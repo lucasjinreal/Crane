@@ -13,6 +13,7 @@
 #![allow(clippy::cast_precision_loss)]
 
 pub mod extended_gguf;
+pub mod fp8;
 pub mod gguf_file;
 pub mod gguf_metadata;
 pub mod iquant;
