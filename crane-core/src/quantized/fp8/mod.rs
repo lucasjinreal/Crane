@@ -7,6 +7,7 @@
 
 pub mod e4m3;
 pub mod e8m0;
+pub mod linear;
 pub mod mxfp8;
 
 pub use e4m3::Fp8E4M3;

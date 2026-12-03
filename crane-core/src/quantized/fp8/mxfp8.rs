@@ -5,7 +5,7 @@
 
 use super::e4m3::Fp8E4M3;
 use super::e8m0::E8M0;
-use candle_core::{Result, bail};
+use candle_core::{Result, Tensor, bail};
 
 /// Number of FP8 elements per MXFP8 scaling block (OCP MX v1.0).
 pub const MXFP8_BLOCK_SIZE: usize = 32;
@@ -122,6 +122,76 @@ impl Mxfp8Matrix {
             out.extend_from_slice(&dequantized);
         }
         out
+    }
+
+    /// Computes the unscaled FP32 dot product of two 32-element `Fp8E4M3` blocks.
+    #[must_use]
+    pub fn block_dot_product(
+        x: &[Fp8E4M3; MXFP8_BLOCK_SIZE],
+        y: &[Fp8E4M3; MXFP8_BLOCK_SIZE],
+    ) -> f32 {
+        x.iter()
+            .zip(y)
+            .map(|(x_elm, y_elm)| x_elm.to_f32() * y_elm.to_f32())
+            .sum()
+    }
+
+    /// Computes `Y = self @ rhs^T` (`[M, K] @ [N, K]^T -> [M, N]`) in row-major
+    /// `f32` with FP32 accumulation across MXFP8 blocks (matching Blackwell W8A8
+    /// block-scaled GEMM semantics).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `self.cols != rhs.cols` or if `self.rows * rhs.rows`
+    /// overflows `usize`.
+    pub fn matmul_t(&self, rhs: &Self) -> Result<Vec<f32>> {
+        if self.cols != rhs.cols {
+            bail!(
+                "mxfp8 matmul_t column mismatch: lhs is [{}x{}], rhs is [{}x{}]",
+                self.rows,
+                self.cols,
+                rhs.rows,
+                rhs.cols
+            );
+        }
+
+        let out_len = self
+            .rows
+            .checked_mul(rhs.rows)
+            .ok_or_else(|| candle_core::Error::Msg("mxfp8 matmul_t output size overflow".into()))?;
+        let k_blocks = self.cols / MXFP8_BLOCK_SIZE;
+        if k_blocks == 0 {
+            return Ok(vec![0.0; out_len]);
+        }
+
+        let (lhs_blocks, _) = self.data.as_chunks::<MXFP8_BLOCK_SIZE>();
+        let (rhs_blocks, _) = rhs.data.as_chunks::<MXFP8_BLOCK_SIZE>();
+        let mut out = Vec::with_capacity(out_len);
+
+        for (lhs_row_blocks, lhs_row_scales) in lhs_blocks
+            .chunks_exact(k_blocks)
+            .zip(self.scales.chunks_exact(k_blocks))
+        {
+            for (rhs_row_blocks, rhs_row_scales) in rhs_blocks
+                .chunks_exact(k_blocks)
+                .zip(rhs.scales.chunks_exact(k_blocks))
+            {
+                let mut acc = 0.0f32;
+                for b in 0..k_blocks {
+                    let dot = Self::block_dot_product(&lhs_row_blocks[b], &rhs_row_blocks[b]);
+                    // Widen to f64 for the scale product so extreme E8M0 pairs
+                    // (e.g. 2^100 * 2^100) do not overflow to Inf before scaling.
+                    let scale_prod = f64::from(lhs_row_scales[b].to_f32())
+                        * f64::from(rhs_row_scales[b].to_f32());
+                    #[allow(clippy::cast_possible_truncation)]
+                    let scaled = (f64::from(dot) * scale_prod) as f32;
+                    acc += scaled;
+                }
+                out.push(acc);
+            }
+        }
+
+        Ok(out)
     }
 }
 
@@ -334,6 +404,77 @@ mod tests {
 
         // E4M3 with 3 mantissa bits has ~2-4% RMS relative quantization error on smooth signals.
         assert!(rel_l2 < 0.05, "relative L2 error too high: {rel_l2}");
+        Ok(())
+    }
+
+    #[test]
+    fn matmul_t_exact_and_matches_dequantized_reference() -> Result<()> {
+        // 2x64 @ 3x64^T -> 2x3 with exact E4M3-representable values per block.
+        let mut lhs_vals = vec![0.0f32; 2 * 64];
+        lhs_vals[0] = 2.0;
+        lhs_vals[32] = 4.0;
+        lhs_vals[64] = -1.5;
+        lhs_vals[96] = 8.0;
+
+        let mut rhs_vals = vec![0.0f32; 3 * 64];
+        // Row 0: [3.0 @ 0, 1.0 @ 32] -> dot(lhs0)=10.0, dot(lhs1)=3.5
+        rhs_vals[0] = 3.0;
+        rhs_vals[32] = 1.0;
+        // Row 1: [-2.0 @ 0, 0.5 @ 32] -> dot(lhs0)=-2.0, dot(lhs1)=7.0
+        rhs_vals[64] = -2.0;
+        rhs_vals[96] = 0.5;
+        // Row 2: all zeros -> [0.0, 0.0]
+
+        let lhs = Mxfp8Matrix::from_f32(&lhs_vals, 2, 64)?;
+        let rhs = Mxfp8Matrix::from_f32(&rhs_vals, 3, 64)?;
+
+        let out = lhs.matmul_t(&rhs)?;
+        let expected = [10.0f32, -2.0, 0.0, 3.5, 7.0, 0.0];
+        assert_eq!(out.len(), expected.len());
+        for (got, exp) in out.iter().zip(&expected) {
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matmul_t_extreme_scales_nan_and_errors() -> Result<()> {
+        // Extreme scales (2^100 and 2^100) with orthogonal non-zero positions
+        // must produce 0.0 rather than 0.0 * Inf = NaN.
+        let big = 2.0f32.powi(108); // shared_exp = 100
+        let mut a = [0.0f32; MXFP8_BLOCK_SIZE];
+        let mut b = [0.0f32; MXFP8_BLOCK_SIZE];
+        a[0] = big;
+        b[1] = big;
+        let lhs = Mxfp8Matrix::from_f32(&a, 1, MXFP8_BLOCK_SIZE)?;
+        let rhs = Mxfp8Matrix::from_f32(&b, 1, MXFP8_BLOCK_SIZE)?;
+        let out = lhs.matmul_t(&rhs)?;
+        assert_eq!(out[0].to_bits(), 0.0f32.to_bits());
+
+        // Complementary extreme scales (2^100 * 2^-100 = 1.0) recover exact product.
+        let small = 2.0f32.powi(-92); // shared_exp = -100
+        let mut c = [0.0f32; MXFP8_BLOCK_SIZE];
+        c[0] = small;
+        let rhs_small = Mxfp8Matrix::from_f32(&c, 1, MXFP8_BLOCK_SIZE)?;
+        let out = lhs.matmul_t(&rhs_small)?;
+        let expected = 2.0f32.powi(16); // 2^108 * 2^-92
+        assert_eq!(out[0].to_bits(), expected.to_bits());
+
+        // NaN scale propagates NaN.
+        let mut bad = [1.0f32; MXFP8_BLOCK_SIZE];
+        bad[0] = f32::NAN;
+        let lhs_nan = Mxfp8Matrix::from_f32(&bad, 1, MXFP8_BLOCK_SIZE)?;
+        let out_nan = lhs_nan.matmul_t(&rhs_small)?;
+        assert!(out_nan[0].is_nan());
+
+        // Column mismatch fails.
+        let wide = Mxfp8Matrix::from_f32(&vec![0.0; 64], 1, 64)?;
+        assert!(lhs.matmul_t(&wide).is_err());
+
+        // Zero-width (k_blocks == 0) returns zeros without panicking.
+        let z_lhs = Mxfp8Matrix::from_f32(&[], 2, 0)?;
+        let z_rhs = Mxfp8Matrix::from_f32(&[], 3, 0)?;
+        assert_eq!(z_lhs.matmul_t(&z_rhs)?, vec![0.0; 6]);
         Ok(())
     }
 }

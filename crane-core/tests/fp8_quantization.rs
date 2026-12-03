@@ -42,8 +42,12 @@ fn mxfp8_reference_linear_accuracy() -> crane_core::Result<()> {
     let x_f32: Vec<f32> = (0..m * k).map(|_| next_bell()).collect();
     let w_f32: Vec<f32> = (0..n * k).map(|_| next_bell() * 0.25).collect();
 
-    let x_q = Mxfp8Matrix::from_f32(&x_f32, m, k)?.to_f32();
-    let w_q = Mxfp8Matrix::from_f32(&w_f32, n, k)?.to_f32();
+    let x_mxfp8 = Mxfp8Matrix::from_f32(&x_f32, m, k)?;
+    let w_mxfp8 = Mxfp8Matrix::from_f32(&w_f32, n, k)?;
+    let y_mxfp8 = x_mxfp8.matmul_t(&w_mxfp8)?;
+
+    let x_q = x_mxfp8.to_f32();
+    let w_q = w_mxfp8.to_f32();
 
     let mut err_sq = 0.0f64;
     let mut ref_sq = 0.0f64;
@@ -52,16 +56,21 @@ fn mxfp8_reference_linear_accuracy() -> crane_core::Result<()> {
     for row in 0..m {
         for out_row in 0..n {
             let mut y_ref = 0.0f64;
-            let mut y_quant = 0.0f64;
+            let mut y_dequant = 0.0f64;
             for col in 0..k {
                 y_ref += f64::from(x_f32[row * k + col]) * f64::from(w_f32[out_row * k + col]);
-                y_quant += f64::from(x_q[row * k + col]) * f64::from(w_q[out_row * k + col]);
+                y_dequant += f64::from(x_q[row * k + col]) * f64::from(w_q[out_row * k + col]);
             }
-            let diff = y_ref - y_quant;
+            let y_got = f64::from(y_mxfp8[row * n + out_row]);
+            assert!(
+                (y_got - y_dequant).abs() < 1e-5,
+                "matmul_t drifted from dequantized reference: got {y_got}, expected {y_dequant}"
+            );
+            let diff = y_ref - y_got;
             err_sq += diff * diff;
             ref_sq += y_ref * y_ref;
-            quant_sq += y_quant * y_quant;
-            dot += y_ref * y_quant;
+            quant_sq += y_got * y_got;
+            dot += y_ref * y_got;
         }
     }
 
