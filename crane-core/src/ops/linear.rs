@@ -88,6 +88,8 @@ pub enum LinearLayer {
     /// llama.cpp i-quant weight kept in its packed encoding (CUDA only;
     /// see [`crate::quantized::iquant::IQuantLinear`]).
     IQuant(crate::quantized::iquant::IQuantLinear),
+    /// OCP Microscaling FP8 (`MXFP8`, E4M3 + E8M0 block-scaled) linear layer.
+    Mxfp8(crate::quantized::fp8::Mxfp8Linear),
 }
 
 impl LinearLayer {
@@ -146,6 +148,7 @@ impl LinearLayer {
             },
             // The packed encoding moves as-is; forward casts to the input dtype.
             Self::IQuant(l) => Ok(Self::IQuant(l.to_device(device)?)),
+            Self::Mxfp8(l) => Ok(Self::Mxfp8(l.to_device(device)?)),
         }
     }
 }
@@ -162,6 +165,7 @@ impl Module for LinearLayer {
             Self::Quantized(q) => q.forward(xs),
             Self::Ternary(t) => t.forward(xs),
             Self::IQuant(l) => l.forward(xs),
+            Self::Mxfp8(l) => l.forward(xs),
         }
     }
 }
@@ -210,6 +214,7 @@ impl LinearLayer {
             Self::Quantized(q) => q.forward(&xs_f32),
             Self::Ternary(t) => t.forward_f32(&xs_f32),
             Self::IQuant(l) => l.forward_f32(&xs_f32),
+            Self::Mxfp8(l) => l.forward_f32(&xs_f32),
         }
     }
 

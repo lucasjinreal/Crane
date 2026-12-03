@@ -2,7 +2,10 @@
 
 #![warn(clippy::pedantic)]
 
-use crane_core::quantized::fp8::{E8M0, Fp8E4M3, MXFP8_BLOCK_SIZE, Mxfp8Matrix};
+use crane_core::candle_core::{DType, Device, Module, Tensor};
+use crane_core::candle_nn::Linear;
+use crane_core::ops::LinearLayer;
+use crane_core::quantized::fp8::{E8M0, Fp8E4M3, MXFP8_BLOCK_SIZE, Mxfp8Linear, Mxfp8Matrix};
 
 #[test]
 fn public_api_exports_and_conversions() {
@@ -84,5 +87,68 @@ fn mxfp8_reference_linear_accuracy() -> crane_core::Result<()> {
         cosine > 0.998,
         "MXFP8 matmul cosine similarity too low: {cosine}"
     );
+    Ok(())
+}
+
+#[test]
+fn linear_layer_mxfp8_matches_standard_decode_and_prefill() -> crane_core::Result<()> {
+    let dev = Device::Cpu;
+    let (out_features, in_features) = (16usize, 64usize);
+
+    let mut state = 0xCAFE_BABE_1234_5678u64;
+    let mut next_val = || -> f32 {
+        let mut sum = 0.0f32;
+        for _ in 0..4 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = f32::from(u16::try_from((state >> 48) & 0xFFFF).unwrap_or(0)) / 65536.0;
+            sum += u - 0.5;
+        }
+        sum
+    };
+
+    let w_vals: Vec<f32> = (0..out_features * in_features)
+        .map(|_| next_val() * 0.5)
+        .collect();
+    let b_vals: Vec<f32> = (0..out_features).map(|_| next_val() * 0.1).collect();
+
+    let w = Tensor::from_vec(w_vals, (out_features, in_features), &dev)?;
+    let bias = Tensor::from_vec(b_vals, out_features, &dev)?;
+
+    let std_layer = LinearLayer::Standard(Linear::new(w.clone(), Some(bias.clone())));
+    let fp8_layer = LinearLayer::Mxfp8(Mxfp8Linear::from_weight(&w, Some(bias))?);
+
+    // Check both decode ([1, 1, K]) and prefill ([2, 8, K]) in F32 and BF16.
+    for shape in [&[1usize, 1, in_features][..], &[2, 8, in_features][..]] {
+        let count: usize = shape.iter().product();
+        let x_vals: Vec<f32> = (0..count).map(|_| next_val()).collect();
+        let x_f32 = Tensor::from_vec(x_vals, shape, &dev)?;
+
+        let y_ref = std_layer.forward(&x_f32)?.flatten_all()?.to_vec1::<f32>()?;
+        let y_got = fp8_layer.forward(&x_f32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(y_ref.len(), y_got.len());
+
+        let err_sq: f64 = y_ref
+            .iter()
+            .zip(&y_got)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum();
+        let ref_sq: f64 = y_ref.iter().map(|&a| f64::from(a).powi(2)).sum();
+        let rel_l2 = (err_sq / ref_sq).sqrt();
+        assert!(
+            rel_l2 < 0.06,
+            "LinearLayer::Mxfp8 relative L2 error too high for shape {shape:?}: {rel_l2}"
+        );
+
+        let x_bf16 = x_f32.to_dtype(DType::BF16)?;
+        let y_bf16 = fp8_layer.forward(&x_bf16)?;
+        assert_eq!(y_bf16.dtype(), DType::BF16);
+        assert_eq!(y_bf16.dims(), &[shape[0], shape[1], out_features]);
+
+        let y_f32 = fp8_layer.forward_f32(&x_bf16)?;
+        assert_eq!(y_f32.dtype(), DType::F32);
+    }
+
     Ok(())
 }

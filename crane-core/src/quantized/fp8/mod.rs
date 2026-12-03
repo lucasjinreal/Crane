@@ -12,4 +12,5 @@ pub mod mxfp8;
 
 pub use e4m3::Fp8E4M3;
 pub use e8m0::E8M0;
+pub use linear::Mxfp8Linear;
 pub use mxfp8::{MXFP8_BLOCK_SIZE, Mxfp8Matrix};

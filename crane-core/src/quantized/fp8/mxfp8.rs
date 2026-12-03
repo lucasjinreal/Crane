@@ -5,7 +5,7 @@
 
 use super::e4m3::Fp8E4M3;
 use super::e8m0::E8M0;
-use candle_core::{Result, Tensor, bail};
+use candle_core::{Result, bail};
 
 /// Number of FP8 elements per MXFP8 scaling block (OCP MX v1.0).
 pub const MXFP8_BLOCK_SIZE: usize = 32;
