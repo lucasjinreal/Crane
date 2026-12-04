@@ -323,25 +323,93 @@ impl<R: Read + Seek> Gguf<R> {
             let len = part_rows * cols / dtype.block_size() * dtype.type_size();
             bytes.extend(self.read_tensor_data(name, offset, len)?);
         }
-        let device = self.device.clone();
+        self.block_quant_linear(dtype, bytes, rows, cols).map(Some)
+    }
+
+    /// The 2-D tensor `name` as consecutive row ranges of `rows` each, one
+    /// linear layer per range: the inverse of [`Self::linear_fused`], for
+    /// files whose converter merged projections that Crane runs apart.
+    /// Block-quantized rows are sliced as bytes (nothing re-quantized); float
+    /// tensors are split densely as [`Self::linear_compact`] keeps them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tensor is missing, not 2-D, an i-quant or
+    /// ternary tensor, or `rows` does not sum to its row count.
+    pub fn linear_split(
+        &mut self,
+        name: &str,
+        rows: &[usize],
+    ) -> Result<Vec<crate::ops::linear::LinearLayer>> {
+        use crate::ops::linear::LinearLayer;
+
+        if self.iquant.contains_key(name)
+            || self
+                .ternary
+                .as_ref()
+                .is_some_and(|ctx| ctx.tensors.tensors.contains_key(name))
+        {
+            candle_core::bail!("{name}: splitting i-quant or ternary tensors is not supported")
+        }
+        let Some(info) = self.ct.tensor_infos.get(name) else {
+            candle_core::bail!("cannot find tensor info for {name}")
+        };
+        let (total, cols) = info.shape.dims2()?;
+        if rows.iter().sum::<usize>() != total {
+            candle_core::bail!("{name} has {total} rows, cannot split as {rows:?}")
+        }
+        let (dtype, offset) = (info.ggml_dtype, info.offset);
+        if matches!(dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16) {
+            let weight = self.dequant_tensor(name)?;
+            let mut start = 0;
+            return rows
+                .iter()
+                .map(|&n| {
+                    let part = weight.narrow(0, start, n)?.contiguous()?;
+                    start += n;
+                    Ok(LinearLayer::Standard(candle_nn::Linear::new(part, None)))
+                })
+                .collect();
+        }
+        let row_bytes = cols / dtype.block_size() * dtype.type_size();
+        let all = self.read_tensor_data(name, offset, total * row_bytes)?;
+        let mut start = 0;
+        rows.iter()
+            .map(|&n| {
+                let part = all[start * row_bytes..(start + n) * row_bytes].to_vec();
+                start += n;
+                self.block_quant_linear(dtype, part, n, cols)
+            })
+            .collect()
+    }
+
+    /// A linear layer over `rows x cols` raw block-quantized bytes.
+    fn block_quant_linear(
+        &self,
+        dtype: GgmlDType,
+        bytes: Vec<u8>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<crate::ops::linear::LinearLayer> {
+        let device = &self.device;
         // As in `linear_on`: k-quants take Crane's packed kernels on SYCL.
         if cfg!(feature = "sycl")
             && device.is_sycl()
             && let Some(ty) = IQuantType::from_k_quant(dtype)
         {
-            let layer = super::iquant::IQuantLinear::new(ty, bytes, rows, cols, &device)?;
-            return Ok(Some(crate::ops::linear::LinearLayer::IQuant(layer)));
+            let layer = super::iquant::IQuantLinear::new(ty, bytes, rows, cols, device)?;
+            return Ok(crate::ops::linear::LinearLayer::IQuant(layer));
         }
         let storage = candle_core::quantized::QStorage::from_data(
             std::borrow::Cow::Owned(bytes),
-            &device,
+            device,
             dtype,
         )?;
         let qmm = candle_core::quantized::QMatMul::from_arc(Arc::new(QTensor::new(
             storage,
             (rows, cols),
         )?))?;
-        Ok(Some(crate::ops::linear::LinearLayer::quantized(qmm)))
+        Ok(crate::ops::linear::LinearLayer::quantized(qmm))
     }
 
     /// Whether [`Self::iquant_experts`] would keep `name` packed on `device`.

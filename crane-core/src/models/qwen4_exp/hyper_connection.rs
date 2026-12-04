@@ -98,7 +98,9 @@ impl GatedResidual {
     /// Load from GGUF, where `prefix` names the mixer (`blk.N.hc_attn`,
     /// `blk.N.hc_ffn`, or `output_hc` for the final one): `{prefix}_norm`
     /// (`[hc, hidden]`, `+1` folded in), `{prefix}_down`, `{prefix}_up` and,
-    /// with `with_inject`, `{prefix}_inject`.
+    /// with `with_inject`, `{prefix}_inject`. Newer converters (the Qwen4
+    /// release) write down and inject as one `{prefix}_down_inject` (down
+    /// rows, then the `hc_count` inject rows), which is split back here.
     ///
     /// # Errors
     ///
@@ -112,13 +114,28 @@ impl GatedResidual {
         with_inject: bool,
     ) -> Result<Self> {
         let norm = gg.dequant_tensor(&format!("{prefix}_norm.weight"))?;
+        let merged = format!("{prefix}_down_inject.weight");
+        let (down, inject) = if with_inject && gg.contains_tensor(&merged) {
+            let (rows, _) = gg.tensor_shape(&merged)?.dims2()?;
+            let Some(low_rank) = rows.checked_sub(hc_count) else {
+                candle_core::bail!("{merged} has {rows} rows, fewer than hc_count {hc_count}")
+            };
+            let [down, inject] =
+                <[LinearLayer; 2]>::try_from(gg.linear_split(&merged, &[low_rank, hc_count])?)
+                    .map_err(|_| candle_core::Error::Msg(format!("{merged}: split failed")))?;
+            (down, Some(inject))
+        } else {
+            let down = gg.linear_compact(&format!("{prefix}_down.weight"))?;
+            let inject = with_inject
+                .then(|| gg.linear_compact(&format!("{prefix}_inject.weight")))
+                .transpose()?;
+            (down, inject)
+        };
         Ok(Self {
             norm: GroupedRmsNorm::from_folded(&norm, hc_count, hidden, eps)?,
-            down: gg.linear_compact(&format!("{prefix}_down.weight"))?,
+            down,
             up: gg.linear_compact(&format!("{prefix}_up.weight"))?,
-            inject: with_inject
-                .then(|| gg.linear_compact(&format!("{prefix}_inject.weight")))
-                .transpose()?,
+            inject,
             hc_count,
         })
     }

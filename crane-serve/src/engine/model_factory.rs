@@ -79,7 +79,10 @@ impl ModelType {
             "qwen3_5_vl" | "qwen3.5_vl" | "qwen3_5-vl" | "qwen3_5vl" | "qwen35_vl"
             | "qwen3_6_vl" | "qwen3.6_vl" | "qwen36_vl" | "qwen3_8_vl" | "qwen3.8_vl"
             | "qwen38_vl" => Self::Qwen3_5VL,
-            "qwen4_exp" | "qwen4exp" | "qwen4-exp" | "qwen4" => Self::Qwen4Exp,
+            // Qwen4 (`qwen4_moe`) is the released Qwen4-Exp architecture.
+            "qwen4_exp" | "qwen4exp" | "qwen4-exp" | "qwen4" | "qwen4_moe" | "qwen4moe" => {
+                Self::Qwen4Exp
+            },
             "qwen3_tts" | "qwen3tts" | "qwen3-tts" | "tts" => Self::Qwen3TTS,
             "voxtral_tts" | "voxtral-tts" | "voxtral" | "voxtral_4b" => Self::VoxtralTTS,
             "kokoro" | "kokoro_tts" | "kokoro-tts" | "kokoro-82m" => Self::Kokoro,
@@ -255,7 +258,11 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                         ModelType::Qwen3_5
                     };
                 },
-                "qwen4_exp" | "qwen4_exp_text" => return ModelType::Qwen4Exp,
+                // Qwen4's `qwen4_moe` is a rename of `qwen4_exp` (transformers
+                // subclasses it without changes; its GGUFs say `qwen4exp`).
+                "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => {
+                    return ModelType::Qwen4Exp;
+                },
                 "minicpmv4_6" | "minicpmv4.6" | "minicpmv4_7" | "minicpmv4.7" => {
                     return ModelType::MinicpmV46;
                 },
@@ -292,7 +299,7 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                 if a.contains("minicpmo") {
                     return ModelType::MiniCpmODuplex;
                 }
-                if a.contains("qwen4exp") || a.contains("qwen4_exp") {
+                if a.contains("qwen4exp") || a.contains("qwen4_exp") || a.contains("qwen4moe") {
                     return ModelType::Qwen4Exp;
                 }
                 if a.contains("qwen3ttsforconditional") || a.contains("qwen3_tts") {
@@ -1291,6 +1298,19 @@ mod tests {
         .unwrap();
         let result = detect_model_type(dir.path().to_str().unwrap());
         assert_eq!(result, ModelType::Qwen4Exp);
+    }
+
+    #[test]
+    fn detect_from_config_json_model_type_qwen4_moe() {
+        for config_json in [
+            r#"{"model_type": "qwen4_moe", "vision_config": {}}"#,
+            r#"{"architectures": ["Qwen4MoeForConditionalGeneration"]}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.json"), config_json).unwrap();
+            let result = detect_model_type(dir.path().to_str().unwrap());
+            assert_eq!(result, ModelType::Qwen4Exp, "{config_json}");
+        }
     }
 
     /// Build a minimal GGUF header: `(key, string value)` metadata pairs only.

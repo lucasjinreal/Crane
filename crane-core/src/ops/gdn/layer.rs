@@ -202,17 +202,34 @@ impl GatedDeltaNet {
     ) -> Result<GdnInputProjection> {
         use super::projection::GdnPart;
 
-        let [qkv, z, b, a] = ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"]
-            .map(|n| format!("{prefix}.{n}.weight"));
+        let [qkv, z, b, a, qkvz, ba] = [
+            "attn_qkv",
+            "attn_gate",
+            "ssm_beta",
+            "ssm_alpha",
+            // Newer converters (the Qwen4 release) store the fused pairs
+            // themselves, rows in the same order as `linear_fused` stacks them.
+            "attn_qkv_gate",
+            "ssm_beta_alpha",
+        ]
+        .map(|n| format!("{prefix}.{n}.weight"));
         let mut groups = Vec::with_capacity(3);
-        match gg.linear_fused(&[&qkv, &z])? {
-            Some(l) => groups.push((l, vec![GdnPart::Qkv, GdnPart::Z])),
-            None => {
-                groups.push((gg.linear(&qkv)?, vec![GdnPart::Qkv]));
-                groups.push((gg.linear(&z)?, vec![GdnPart::Z]));
-            },
+        if gg.contains_tensor(&qkvz) {
+            groups.push((gg.linear(&qkvz)?, vec![GdnPart::Qkv, GdnPart::Z]));
+        } else {
+            match gg.linear_fused(&[&qkv, &z])? {
+                Some(l) => groups.push((l, vec![GdnPart::Qkv, GdnPart::Z])),
+                None => {
+                    groups.push((gg.linear(&qkv)?, vec![GdnPart::Qkv]));
+                    groups.push((gg.linear(&z)?, vec![GdnPart::Z]));
+                },
+            }
         }
-        let ba = Tensor::cat(&[gg.dequant_tensor(&b)?, gg.dequant_tensor(&a)?], 0)?;
+        let ba = if gg.contains_tensor(&ba) {
+            gg.dequant_tensor(&ba)?
+        } else {
+            Tensor::cat(&[gg.dequant_tensor(&b)?, gg.dequant_tensor(&a)?], 0)?
+        };
         groups.push((
             LinearLayer::Standard(candle_nn::Linear::new(ba, None)),
             vec![GdnPart::B, GdnPart::A],
