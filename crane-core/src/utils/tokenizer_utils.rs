@@ -252,9 +252,25 @@ fn is_gguf_added_token(token_type: i32) -> bool {
 /// Marking type 4 special makes the GGUF path silently swallow reasoning and
 /// tool-call markers that the safetensors path emits, so the two disagree on
 /// the same model and downstream `</think>` / `<tool_call>` parsing breaks.
-fn is_gguf_special_token(token_type: i32) -> bool {
-    token_type == 3
+///
+/// Not every converter types those markers `USER_DEFINED`: the unsloth Qwen4
+/// GGUFs mark `<think>` / `<tool_call>` CONTROL. They are protocol text that
+/// crane-serve parses out of decoded output, so [`TEXT_MARKERS`] are never
+/// special, whatever their type.
+fn is_gguf_special_token(token_type: i32, content: &str) -> bool {
+    token_type == 3 && !TEXT_MARKERS.contains(&content)
 }
+
+/// Reasoning and tool-call delimiters that must survive
+/// `decode(skip_special_tokens = true)` (HF declares them `"special": false`).
+const TEXT_MARKERS: &[&str] = &[
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+];
 
 /// Build a HF-compatible `tokenizers::Tokenizer` directly from the BPE
 /// vocab, merges, and added/special token metadata embedded in a GGUF file.
@@ -365,7 +381,7 @@ pub fn build_tokenizer_from_gguf(ct: &Content) -> Result<Tokenizer> {
                 if is_gguf_added_token(n)
                     && let Some(tok) = tokens.get(i)
                 {
-                    let mut at = AddedToken::from(tok.clone(), is_gguf_special_token(n));
+                    let mut at = AddedToken::from(tok.clone(), is_gguf_special_token(n, tok));
                     at.normalized = true;
                     if !added.iter().any(|a| a.content == tok.as_str()) {
                         added.push(at);
@@ -493,11 +509,22 @@ mod tests {
     fn gguf_control_is_special_but_user_defined_is_not() {
         // CONTROL: added and special.
         assert!(is_gguf_added_token(3));
-        assert!(is_gguf_special_token(3));
+        assert!(is_gguf_special_token(3, "<|im_end|>"));
 
         // USER_DEFINED: added but NOT special.
         assert!(is_gguf_added_token(4));
-        assert!(!is_gguf_special_token(4));
+        assert!(!is_gguf_special_token(4, "<think>"));
+    }
+
+    /// The unsloth Qwen4 GGUFs type `<think>` / `<tool_call>` CONTROL; they
+    /// must still survive decoding, or crane-serve cannot split reasoning or
+    /// parse tool calls.
+    #[test]
+    fn reasoning_and_tool_markers_are_never_special() {
+        for marker in TEXT_MARKERS {
+            assert!(!is_gguf_special_token(3, marker), "{marker}");
+        }
+        assert!(is_gguf_special_token(3, "<|im_start|>"));
     }
 
     /// Plain vocab, padding placeholders and byte fallbacks are not added
@@ -509,7 +536,10 @@ mod tests {
                 !is_gguf_added_token(t),
                 "type {t} should not be an added token"
             );
-            assert!(!is_gguf_special_token(t), "type {t} should not be special");
+            assert!(
+                !is_gguf_special_token(t, "x"),
+                "type {t} should not be special"
+            );
         }
     }
 
