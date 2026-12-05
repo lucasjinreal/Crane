@@ -7,10 +7,14 @@ use super::e4m3::Fp8E4M3;
 use super::e8m0::E8M0;
 use candle_core::{Result, bail};
 
-/// Number of FP8 elements per MXFP8 scaling block (OCP MX v1.0).
+/// Number of FP8 elements per MXFP8 scaling block (OCP MX v1.0 / v1.1).
 pub const MXFP8_BLOCK_SIZE: usize = 32;
 const F32_BIAS: i32 = 127;
 const E4M3_EMAX: i32 = 8;
+/// 23-bit IEEE-754 `f32` mantissa of `1.75` (`448.0 / 256.0`): values with
+/// mantissa strictly greater than this exceed E4M3's max (`448.0`) at the
+/// floor scale and trigger OCP MX v1.1 `expAdj = 1`.
+const E4M3_MAX_MANTISSA_F32: u32 = 0x60_0000;
 
 /// Row-major MXFP8 matrix storing element bytes (`data`) and shared block
 /// exponents (`scales`) in separate contiguous buffers (`SoA` layout) suitable
@@ -25,7 +29,8 @@ pub struct Mxfp8Matrix {
 
 impl Mxfp8Matrix {
     /// Quantizes one 32-element `f32` block to MXFP8 (E4M3 + E8M0) following
-    /// OCP MX v1.0 §6.3 (`shared_exp = floor(log2(max_abs)) - 8`).
+    /// OCP MX v1.1 (`shared_exp = floor(log2(max_abs)) - 8 + expAdj`,
+    /// equivalent to `ceil(log2(max_abs / 448.0))`).
     #[must_use]
     pub fn quantize_block(vals: &[f32; MXFP8_BLOCK_SIZE]) -> ([Fp8E4M3; MXFP8_BLOCK_SIZE], E8M0) {
         if vals.iter().any(|v| !v.is_finite()) {
@@ -37,7 +42,10 @@ impl Mxfp8Matrix {
                     max = val.abs();
                 }
             }
-            let shared_exp = ((max.to_bits() >> 23) & 0xFF).cast_signed() - (F32_BIAS + E4M3_EMAX);
+            let max_bits = max.to_bits();
+            let exp_adj = i32::from((max_bits & 0x7F_FFFF) > E4M3_MAX_MANTISSA_F32);
+            let shared_exp =
+                ((max_bits >> 23) & 0xFF).cast_signed() - (F32_BIAS + E4M3_EMAX) + exp_adj;
             let scale = E8M0::from_unbiased_exp(shared_exp);
             let scale_f32 = scale.to_f32();
             let quantized = vals.map(|v| Fp8E4M3::from_f32(v / scale_f32));
@@ -90,6 +98,43 @@ impl Mxfp8Matrix {
             cols,
             data,
             scales,
+        })
+    }
+
+    /// Reconstructs an [`Mxfp8Matrix`] from raw E4M3 element bytes and E8M0
+    /// scale bytes (e.g., when transferring a quantized weight back from GPU
+    /// storage to CPU).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cols` is not divisible by [`MXFP8_BLOCK_SIZE`],
+    /// if `rows * cols` overflows `usize`, or if `data`/`scales` lengths do not
+    /// match `(rows, cols)`.
+    pub fn from_parts(rows: usize, cols: usize, data: Vec<u8>, scales: Vec<u8>) -> Result<Self> {
+        if !cols.is_multiple_of(MXFP8_BLOCK_SIZE) {
+            bail!("Columns must be cleanly divisible by block size {MXFP8_BLOCK_SIZE}");
+        }
+        let expected_data = rows
+            .checked_mul(cols)
+            .ok_or_else(|| candle_core::Error::Msg("mxfp8 matrix size overflow".into()))?;
+        let expected_scales = expected_data / MXFP8_BLOCK_SIZE;
+        if data.len() != expected_data {
+            bail!(
+                "mxfp8 data length ({}) does not match {rows}x{cols} ({expected_data})",
+                data.len()
+            );
+        }
+        if scales.len() != expected_scales {
+            bail!(
+                "mxfp8 scales length ({}) does not match expected block count ({expected_scales})",
+                scales.len()
+            );
+        }
+        Ok(Self {
+            rows,
+            cols,
+            data: data.into_iter().map(Fp8E4M3).collect(),
+            scales: scales.into_iter().map(E8M0).collect(),
         })
     }
 
@@ -193,6 +238,16 @@ impl Mxfp8Matrix {
 
         Ok(out)
     }
+
+    #[must_use]
+    pub fn data_bytes(&self) -> Vec<u8> {
+        self.data.iter().map(|v| v.0).collect()
+    }
+
+    #[must_use]
+    pub fn scales_bytes(&self) -> Vec<u8> {
+        self.scales.iter().map(|s| s.0).collect()
+    }
 }
 
 #[cfg(test)]
@@ -258,22 +313,44 @@ mod tests {
     }
 
     #[test]
-    fn block_ocp_section_6_3_saturation_in_top_binade() {
-        // 450.0 is in (448, 512): floor(log2(450)) = 8 -> shared_exp = 0 -> scale = 1.0.
-        // Under OCP MX v1.0 §6.3, 450.0 saturates to E4M3::MAX (448.0).
-        let mut vals = [0.0f32; MXFP8_BLOCK_SIZE];
-        vals[0] = 450.0;
-        vals[1] = -450.0;
-        vals[2] = 16.0;
-        let (q, scale) = Mxfp8Matrix::quantize_block(&vals);
+    fn block_ocp_v1_1_exp_adj_boundaries() {
+        // Exactly 448.0 (mantissa == 0x60_0000): expAdj = 0 -> scale = 1.0, exact.
+        let mut at_max = [0.0f32; MXFP8_BLOCK_SIZE];
+        at_max[0] = 448.0;
+        let (q, scale) = Mxfp8Matrix::quantize_block(&at_max);
         assert_eq!(scale, E8M0::ONE);
         assert_eq!(q[0], Fp8E4M3::MAX);
-        assert_eq!(q[1], Fp8E4M3::MIN);
+
+        // 1 ULP above 448.0 (mantissa == 0x60_0001): expAdj = 1 -> scale = 2.0.
+        let mut above_max = [0.0f32; MXFP8_BLOCK_SIZE];
+        above_max[0] = f32::from_bits(448.0f32.to_bits() + 1);
+        let (_, scale) = Mxfp8Matrix::quantize_block(&above_max);
+        assert_eq!(scale, E8M0::from_unbiased_exp(1));
+
+        // 480.0 (= 1.875 * 2^8) gets expAdj = 1 -> scale = 2.0 -> 240.0 in E4M3 (exact!).
+        let mut vals = [0.0f32; MXFP8_BLOCK_SIZE];
+        vals[0] = 480.0;
+        vals[1] = -480.0;
+        vals[2] = 16.0;
+        let (q, scale) = Mxfp8Matrix::quantize_block(&vals);
+        assert_eq!(scale, E8M0::from_unbiased_exp(1));
+        assert_eq!(q[0], Fp8E4M3::from_f32(240.0));
+        assert_eq!(q[1], Fp8E4M3::from_f32(-240.0));
 
         let out = Mxfp8Matrix::dequantize_block(&q, scale);
-        assert_eq!(out[0].to_bits(), 448.0f32.to_bits());
-        assert_eq!(out[1].to_bits(), (-448.0f32).to_bits());
+        assert_eq!(out[0].to_bits(), 480.0f32.to_bits());
+        assert_eq!(out[1].to_bits(), (-480.0f32).to_bits());
         assert_eq!(out[2].to_bits(), 16.0f32.to_bits());
+
+        // 512.0 (= 1.0 * 2^9, mantissa == 0): expAdj = 0 -> shared_exp = 9 - 8 = 1 -> scale = 2.0.
+        let mut next_pow2 = [0.0f32; MXFP8_BLOCK_SIZE];
+        next_pow2[0] = 512.0;
+        let (q, scale) = Mxfp8Matrix::quantize_block(&next_pow2);
+        assert_eq!(scale, E8M0::from_unbiased_exp(1));
+        assert_eq!(
+            Mxfp8Matrix::dequantize_block(&q, scale)[0].to_bits(),
+            512.0f32.to_bits()
+        );
     }
 
     #[test]
@@ -306,16 +383,27 @@ mod tests {
         assert_eq!(out[0].to_bits(), sub.to_bits());
         assert_eq!(out[1].to_bits(), (-sub).to_bits());
 
-        // f32::MAX (~2^128): exp_bits = 254 -> shared_exp = 119 -> finite scale 2^119.
+        // Large value near f32::MAX (240 * 2^120 = 1.875 * 2^127): expAdj = 1
+        // gives scale = 2^120 and exact round-trip (no v1.0 clipping).
+        let huge_exact = 240.0 * 2.0f32.powi(120);
         let mut huge = [0.0f32; MXFP8_BLOCK_SIZE];
-        huge[0] = f32::MAX;
-        huge[1] = -f32::MAX;
+        huge[0] = huge_exact;
+        huge[1] = -huge_exact;
         let (q, scale) = Mxfp8Matrix::quantize_block(&huge);
-        assert_eq!(scale, E8M0::from_unbiased_exp(119));
+        assert_eq!(scale, E8M0::from_unbiased_exp(120));
         let out = Mxfp8Matrix::dequantize_block(&q, scale);
-        let expected = 448.0 * 2.0f32.powi(119);
-        assert_eq!(out[0].to_bits(), expected.to_bits());
-        assert_eq!(out[1].to_bits(), (-expected).to_bits());
+        assert_eq!(out[0].to_bits(), huge_exact.to_bits());
+        assert_eq!(out[1].to_bits(), (-huge_exact).to_bits());
+
+        // f32::MAX (~2^128): exp_bits = 254, expAdj = 1 -> scale = 2^120,
+        // quantized element is finite 256.0 (never NaN).
+        let mut max_block = [0.0f32; MXFP8_BLOCK_SIZE];
+        max_block[0] = f32::MAX;
+        max_block[1] = -f32::MAX;
+        let (q, scale) = Mxfp8Matrix::quantize_block(&max_block);
+        assert_eq!(scale, E8M0::from_unbiased_exp(120));
+        assert_eq!(q[0], Fp8E4M3::from_f32(256.0));
+        assert_eq!(q[1], Fp8E4M3::from_f32(-256.0));
     }
 
     #[test]
@@ -475,6 +563,20 @@ mod tests {
         let z_lhs = Mxfp8Matrix::from_f32(&[], 2, 0)?;
         let z_rhs = Mxfp8Matrix::from_f32(&[], 3, 0)?;
         assert_eq!(z_lhs.matmul_t(&z_rhs)?, vec![0.0; 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn from_parts_roundtrip_and_validation() -> Result<()> {
+        let vals: Vec<f32> = (0u16..64).map(|i| f32::from(i) * 0.25).collect();
+        let mat = Mxfp8Matrix::from_f32(&vals, 2, 32)?;
+        let rebuilt = Mxfp8Matrix::from_parts(2, 32, mat.data_bytes(), mat.scales_bytes())?;
+        assert_eq!(rebuilt, mat);
+
+        // Wrong data length, wrong scales length, bad cols.
+        assert!(Mxfp8Matrix::from_parts(2, 32, vec![0; 63], vec![0; 2]).is_err());
+        assert!(Mxfp8Matrix::from_parts(2, 32, vec![0; 64], vec![0; 1]).is_err());
+        assert!(Mxfp8Matrix::from_parts(2, 16, vec![0; 32], vec![0; 1]).is_err());
         Ok(())
     }
 }

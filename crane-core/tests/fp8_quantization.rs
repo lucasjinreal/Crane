@@ -152,3 +152,122 @@ fn linear_layer_mxfp8_matches_standard_decode_and_prefill() -> crane_core::Resul
 
     Ok(())
 }
+
+/// Independent exact-f64 reference E4M3 encoder (no bit-twiddling): evaluates
+/// all 127 non-negative E4M3 magnitudes from the OCP formula and selects the
+/// closest one with IEEE round-to-nearest-even tie breaking and saturation.
+fn reference_e4m3_from_f32(val: f32) -> Fp8E4M3 {
+    if val.is_nan() {
+        return Fp8E4M3::NAN;
+    }
+    let sign_bit: u8 = if val.is_sign_negative() { 0x80 } else { 0x00 };
+    let abs = f64::from(val.abs());
+    if abs >= 448.0 {
+        return Fp8E4M3(sign_bit | 0x7E);
+    }
+
+    let mut best_code = 0u8;
+    let mut best_dist = f64::INFINITY;
+    for raw in 0u8..=0x7Eu8 {
+        let e = i32::from((raw >> 3) & 0xF);
+        let m = f64::from(raw & 0x7);
+        let candidate = if e == 0 {
+            m * 2.0f64.powi(-9)
+        } else {
+            (1.0 + m / 8.0) * 2.0f64.powi(e - 7)
+        };
+        let dist = (abs - candidate).abs();
+        let better_tie = (dist - best_dist).abs() == 0.0 && (raw & 1) == 0;
+        if dist < best_dist || better_tie {
+            best_dist = dist;
+            best_code = raw;
+        }
+    }
+    Fp8E4M3(sign_bit | best_code)
+}
+
+#[test]
+fn e4m3_matches_exact_f64_reference_oracle() {
+    // 1. Every finite E4M3 value, every exact midpoint between adjacent E4M3
+    //    values, and +/- 1 f32 ULP around every midpoint (both signs).
+    let mut grid = [0.0f32; 127];
+    for (raw, slot) in grid.iter_mut().enumerate() {
+        let code = u8::try_from(raw).unwrap_or(0);
+        *slot = Fp8E4M3(code).to_f32();
+    }
+
+    let mut probe_values = vec![0.0f32, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    for i in 0..grid.len() {
+        let v = grid[i];
+        probe_values.push(v);
+        probe_values.push(-v);
+        if i + 1 < grid.len() {
+            #[allow(clippy::cast_possible_truncation)]
+            let mid = f64::midpoint(f64::from(v), f64::from(grid[i + 1])) as f32;
+            let below = f32::from_bits(mid.to_bits() - 1);
+            let above = f32::from_bits(mid.to_bits() + 1);
+            for p in [below, mid, above] {
+                probe_values.push(p);
+                probe_values.push(-p);
+            }
+        }
+    }
+
+    // 2. 10,000 pseudo-random floats spanning subnormals through overflow.
+    let mut state = 0xDEAD_BEEF_CAFE_0001u64;
+    for _ in 0..10_000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let sign = if (state >> 63) == 1 { -1.0f32 } else { 1.0f32 };
+        // Exponents spanning 2^-14..2^10 covers underflow, subnormals, normals, overflow.
+        let exp = i32::try_from((state >> 56) % 25).unwrap_or(0) - 14;
+        let mant = 1.0 + f32::from(u16::try_from((state >> 32) & 0xFFFF).unwrap_or(0)) / 65536.0;
+        probe_values.push(sign * mant * 2.0f32.powi(exp));
+    }
+
+    for val in probe_values {
+        assert_eq!(
+            Fp8E4M3::from_f32(val),
+            reference_e4m3_from_f32(val),
+            "E4M3 oracle mismatch for {val} ({:#010x})",
+            val.to_bits()
+        );
+    }
+}
+
+#[test]
+fn mxfp8_scale_matches_f64_ceil_reference_across_all_binades() {
+    // Independent f64 reference for OCP MX v1.1 expAdj scale:
+    //   shared_exp = clamp(ceil(log2(max_abs / 448.0)), -127, 127)
+    let mut test_maxes = vec![0.0f32, f32::MIN_POSITIVE, f32::MAX, 2.0f32.powi(-140)];
+    for exp in -126..=126 {
+        let base = 2.0f32.powi(exp);
+        let edge = 1.75 * base; // exact E4M3 max mantissa boundary (0x60_0000)
+        test_maxes.push(base);
+        test_maxes.push(f32::from_bits(edge.to_bits() - 1));
+        test_maxes.push(edge);
+        test_maxes.push(f32::from_bits(edge.to_bits() + 1));
+        test_maxes.push(1.875 * base);
+    }
+
+    for max_abs in test_maxes {
+        let mut block = [0.0f32; MXFP8_BLOCK_SIZE];
+        block[0] = max_abs;
+        let (_, scale) = Mxfp8Matrix::quantize_block(&block);
+
+        let expected = if max_abs == 0.0 {
+            E8M0(0x00)
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let exp = (f64::from(max_abs) / 448.0_f64).log2().ceil() as i32;
+            E8M0::from_unbiased_exp(exp)
+        };
+        assert_eq!(
+            scale,
+            expected,
+            "MXFP8 v1.1 scale mismatch for max_abs={max_abs:e} ({:#010x})",
+            max_abs.to_bits()
+        );
+    }
+}
