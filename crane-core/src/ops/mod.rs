@@ -20,6 +20,7 @@ pub mod biased_linear;
 #[cfg(any(feature = "flash-attn", feature = "flash-inference"))]
 pub mod flash_split;
 pub mod float_math;
+pub mod fp8;
 pub mod fused_ops;
 pub mod gdn;
 pub mod hyper_connection;
@@ -38,7 +39,7 @@ pub mod rocm;
 
 pub use fused_ops::*;
 pub use gdn::*;
-pub use linear::LinearLayer;
+pub use linear::{LinearLayer, QuantizationDType};
 
 #[cfg(feature = "cuda")]
 pub mod cuda_graph;

@@ -656,7 +656,7 @@ pub fn create_backend(
         )?)),
         ModelType::Qwen3_5 => {
             let quant = quant
-                .map(crane_core::ops::linear::parse_ggml_dtype)
+                .map(crane_core::ops::linear::parse_quant_dtype)
                 .transpose()?;
             let q35_fmt = match format {
                 ModelFormat::Safetensors => crane_core::models::qwen3_5::ModelFormat::Safetensors,

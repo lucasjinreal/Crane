@@ -21,7 +21,6 @@
 //! `max_concurrent=1`, so this matches the existing constraint.
 
 use anyhow::{Context, Error as E, Result};
-use candle_core::quantized::GgmlDType;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use tokenizers::Tokenizer;
@@ -30,6 +29,7 @@ use super::config::{VisionConfig, load_config};
 use super::model::Qwen3_5TextModel;
 use super::processor::{PreprocessorConfig, load_preprocessor_config};
 use super::vision::Qwen3_5VisionModel;
+use crate::ops::linear::QuantizationDType;
 use crate::utils::token_output_stream::TokenOutputStream;
 use crate::utils::utils;
 
@@ -98,7 +98,7 @@ impl Qwen3_5VLModel {
         model_path: &str,
         device: &Device,
         dtype: &DType,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         let tokenizer_path = std::path::Path::new(model_path).join("tokenizer.json");
         if !tokenizer_path.exists() {
