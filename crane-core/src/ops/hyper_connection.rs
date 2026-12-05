@@ -590,9 +590,6 @@ mod metal {
 mod sycl {
     use std::ffi::c_void;
 
-    use candle_core::op::BackpropOp;
-    use candle_core::{Result, Shape, Storage, SyclStorage, Tensor};
-
     // libcrane_gdn_sycl.so — linked by build.rs when `--features sycl`.
     unsafe extern "C" {
         pub fn crane_hc_norm_sycl(
@@ -638,46 +635,7 @@ mod sycl {
         ) -> i32;
     }
 
-    pub fn int(n: usize) -> Result<i32> {
-        i32::try_from(n).map_err(|_| candle_core::Error::Msg(format!("{n} exceeds i32")))
-    }
-
-    /// Device pointer to the first element of contiguous `t`.
-    pub fn ptr(t: &Tensor) -> Result<*const c_void> {
-        let (storage, layout) = t.storage_and_layout();
-        match &*storage {
-            Storage::Sycl(st) => Ok(unsafe {
-                st.buf()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(layout.start_offset() * t.dtype().size_in_bytes())
-                    .cast::<c_void>()
-            }),
-            _ => candle_core::bail!("hyper-connection op: expected a sycl tensor"),
-        }
-    }
-
-    /// Allocate an output like `like` with `shape` and run `kernel` into it.
-    pub fn launch(
-        like: &Tensor,
-        shape: Shape,
-        kernel: impl FnOnce(*mut c_void, *mut c_void) -> Result<i32>,
-    ) -> Result<Tensor> {
-        let dev = like.device().as_sycl_device()?.clone();
-        let dtype = like.dtype();
-        let n = shape.elem_count();
-        let out = dev.alloc_bytes(n * dtype.size_in_bytes())?;
-        let status = kernel(dev.queue().native_ptr(), out.as_mut_ptr())?;
-        if status != 0 {
-            candle_core::bail!("hyper-connection SYCL kernel failed (status {status})");
-        }
-        Ok(Tensor::from_storage(
-            Storage::Sycl(SyclStorage::from_buffer(&dev, out, dtype, n)),
-            shape,
-            BackpropOp::none(),
-            false,
-        ))
-    }
+    pub use crate::ops::sycl_util::{int, launch, ptr};
 }
 
 #[cfg(all(test, any(feature = "sycl", feature = "metal", feature = "cuda")))]

@@ -35,6 +35,8 @@ pub mod quant_iq;
 pub mod quant_ternary;
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 pub mod rocm;
+#[cfg(feature = "sycl")]
+pub mod sycl_util;
 
 pub use fused_ops::*;
 pub use gdn::*;

@@ -409,6 +409,8 @@ impl TextConfig {
             // HF `Qwen4ExpTextConfig.norm_topk_prob` is always true.
             norm_topk_prob: true,
             decoder_sparse_step: None,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         }
     }
 }

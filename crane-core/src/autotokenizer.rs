@@ -342,6 +342,26 @@ fn rewrite_python_str_methods(template: &str) -> String {
     out
 }
 
+/// Rewrite transformers' `{% generation %}` / `{% endgeneration %}` (a
+/// Jinja extension marking assistant tokens for training masks, used e.g. by
+/// the Qwen4 template) into an always-true `if`, which renders the body
+/// unchanged as transformers does. The tag delimiters and their `-`
+/// whitespace-control markers are kept, so trimming stays identical.
+fn rewrite_generation_blocks(template: &str) -> String {
+    static TAG: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(\{%-?\s*)(end)?generation(\s*-?%\})").expect("valid regex")
+    });
+    TAG.replace_all(template, |c: &fancy_regex::Captures<'_, str>| {
+        let keyword = if c.get(2).is_some() {
+            "endif"
+        } else {
+            "if true"
+        };
+        format!("{}{keyword}{}", &c[1], &c[3])
+    })
+    .into_owned()
+}
+
 /// Rewrite `.split(SEP)[N]` to ` | split(SEP) | first/last`.
 /// Handles `[0]` → `| first` and `[-1]` → `| last`.
 fn rewrite_split_index(template: &str) -> String {
@@ -500,7 +520,7 @@ impl AutoTokenizer {
         })?;
         // Rewrite Python-style method calls to minijinja filter syntax.
         // e.g. `content.startswith('x')` → `content | startswith('x')`
-        let template_str = rewrite_python_str_methods(template_str);
+        let template_str = rewrite_generation_blocks(&rewrite_python_str_methods(template_str));
 
         let mut env = minijinja::Environment::new();
         // Register Python-compatible builtins (tojson, namespace, etc.)
@@ -558,41 +578,108 @@ impl AutoTokenizer {
         // `tojson` (used by tool-calling templates, e.g. `tool | tojson`).
         // minijinja's built-in needs the `json` feature AND uses compact
         // separators; HF/Jinja2 emit Python `json.dumps` defaults — `", "` /
-        // `": "` — plus HTML-safe escaping. Match that for byte-parity.
+        // `": "` — plus HTML-safe escaping. Match that for byte-parity. The
+        // `json.dumps` keyword arguments HF templates pass are honored too:
+        // `sort_keys`, `separators=(item, key)` (Inkling 2's tool block uses
+        // `tojson(sort_keys=true, separators=(",", ":"))`) and `ensure_ascii`
+        // (accepted; output stays UTF-8 as HF's default). `indent` is refused
+        // rather than ignored, so an unsupported layout fails loudly.
         env.add_filter(
             "tojson",
-            |v: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
-                struct Py;
+            |v: minijinja::Value,
+             kwargs: minijinja::value::Kwargs|
+             -> Result<minijinja::Value, minijinja::Error> {
+                struct Py {
+                    item: Vec<u8>,
+                    key: Vec<u8>,
+                }
                 impl serde_json::ser::Formatter for Py {
                     fn begin_array_value<W: ?Sized + std::io::Write>(
                         &mut self,
                         w: &mut W,
                         first: bool,
                     ) -> std::io::Result<()> {
-                        if first { Ok(()) } else { w.write_all(b", ") }
+                        if first {
+                            Ok(())
+                        } else {
+                            w.write_all(&self.item)
+                        }
                     }
                     fn begin_object_key<W: ?Sized + std::io::Write>(
                         &mut self,
                         w: &mut W,
                         first: bool,
                     ) -> std::io::Result<()> {
-                        if first { Ok(()) } else { w.write_all(b", ") }
+                        if first {
+                            Ok(())
+                        } else {
+                            w.write_all(&self.item)
+                        }
                     }
                     fn begin_object_value<W: ?Sized + std::io::Write>(
                         &mut self,
                         w: &mut W,
                     ) -> std::io::Result<()> {
-                        w.write_all(b": ")
+                        w.write_all(&self.key)
                     }
                 }
+                fn sorted(v: serde_json::Value) -> serde_json::Value {
+                    match v {
+                        serde_json::Value::Object(m) => {
+                            let mut entries: Vec<_> = m.into_iter().collect();
+                            entries.sort_by(|a, b| a.0.cmp(&b.0));
+                            serde_json::Value::Object(
+                                entries.into_iter().map(|(k, v)| (k, sorted(v))).collect(),
+                            )
+                        },
+                        serde_json::Value::Array(a) => {
+                            serde_json::Value::Array(a.into_iter().map(sorted).collect())
+                        },
+                        other => other,
+                    }
+                }
+
+                let invalid = |msg: String| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, msg)
+                };
+                let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+                let separators: Option<minijinja::Value> = kwargs.get("separators")?;
+                let indent: Option<minijinja::Value> = kwargs.get("indent")?;
+                let _: Option<bool> = kwargs.get("ensure_ascii")?;
+                kwargs.assert_all_used()?;
+                if indent.as_ref().is_some_and(|i| !i.is_none()) {
+                    return Err(invalid("tojson: indent is not supported".into()));
+                }
+                let (item_sep, key_sep) = match separators.filter(|s| !s.is_none()) {
+                    Some(seps) => {
+                        let parts: Vec<String> = seps
+                            .try_iter()?
+                            .map(|p| p.as_str().map(str::to_owned))
+                            .collect::<Option<_>>()
+                            .ok_or_else(|| invalid("tojson: separators must be strings".into()))?;
+                        let [item, key]: [String; 2] = parts.try_into().map_err(|_| {
+                            invalid("tojson: separators must be (item, key)".into())
+                        })?;
+                        (item, key)
+                    },
+                    None => (", ".to_string(), ": ".to_string()),
+                };
                 let mut out = Vec::new();
-                let mut ser = serde_json::Serializer::with_formatter(&mut out, Py);
-                serde::Serialize::serialize(&v, &mut ser).map_err(|e| {
-                    minijinja::Error::new(
-                        minijinja::ErrorKind::InvalidOperation,
-                        format!("tojson: {e}"),
-                    )
-                })?;
+                let mut ser = serde_json::Serializer::with_formatter(
+                    &mut out,
+                    Py {
+                        item: item_sep.into_bytes(),
+                        key: key_sep.into_bytes(),
+                    },
+                );
+                let result = if sort_keys == Some(true) {
+                    let json =
+                        serde_json::to_value(&v).map_err(|e| invalid(format!("tojson: {e}")))?;
+                    serde::Serialize::serialize(&sorted(json), &mut ser)
+                } else {
+                    serde::Serialize::serialize(&v, &mut ser)
+                };
+                result.map_err(|e| invalid(format!("tojson: {e}")))?;
                 let s = String::from_utf8(out).unwrap_or_default();
                 let mut rv = String::with_capacity(s.len());
                 for c in s.chars() {
@@ -608,8 +695,9 @@ impl AutoTokenizer {
             },
         );
 
-        env.add_template("default", &template_str).unwrap();
-        let tmpl = env.get_template("default").unwrap();
+        // A template this engine cannot parse fails the request, not the process.
+        env.add_template("default", &template_str)?;
+        let tmpl = env.get_template("default")?;
         let eos = if let Some(eos) = &self.config.eos_token {
             match eos {
                 Token::String(realeos) => realeos,
@@ -737,6 +825,21 @@ mod tests {
             enable_thinking,
             reasoning_effort,
         )
+    }
+
+    /// The Qwen4 template wraps assistant turns in transformers'
+    /// `{% generation %}` extension tag; it renders its body unchanged, with
+    /// the `-` markers still trimming whitespace.
+    #[test]
+    fn generation_tag_renders_its_body() {
+        let template = "a\n  {%- generation -%}\n  b\n  {%- endgeneration %}c{% generation %}d{% endgeneration %}";
+        assert_eq!(render_with(template, None), "abcd");
+    }
+
+    /// A template the engine cannot parse is a request error, not a panic.
+    #[test]
+    fn unparsable_template_is_an_error() {
+        assert!(render_full("{% frobnicate %}", None, None).is_err());
     }
 
     /// `None` must leave the variable UNDEFINED, not set it to `none` — Jinja

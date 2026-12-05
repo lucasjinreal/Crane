@@ -9,6 +9,7 @@ This directory contains simple, user-friendly examples showing how to use the Cr
 - `chat_streaming.rs`: Chat with real-time streaming responses — token-by-token output
 - `chat_cli.rs`: Interactive multi-turn chat REPL — `--model-type` selects the backend (`qwen25`, `qwen3`, `qwen35` (default), `hunyuan`, `minicpm5`)
 - `hunyuan_simple.rs`: Hunyuan Dense model inference
+- `inkling2_simple.rs`: greedy chat with an `inkling2_loop` GGUF — **Inkling-2-Mini** ([unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)), rendered with the GGUF's own chat template; thinking and answer stream as generated. `DSPARK=<checkpoint dir>` (holding `config.json` + `mtp.safetensors`, fetch with `--model inkling-2-mini-dspark`) turns on speculative decoding with the checkpoint's drafter (same greedy output). `REASONING_EFFORT` (default `none`) and `MAX_NEW_TOKENS` (default 256)
 - `ornith_tools.rs`: Ornith (Qwen3.5-arch) tool-calling demo — chat-template `tool_call`/`tool` turns
 
 ### Audio Examples
@@ -115,6 +116,13 @@ cargo run --bin kugelaudio_simple --release --features metal -- \
 # MiniCPM5-1B chat (interactive REPL) — safetensors dir or a bare .gguf file both work
 cargo run --bin chat_cli --release -- -m /path/to/MiniCPM5-1B --model-type minicpm5
 cargo run --bin chat_cli --release -- -m /path/to/MiniCPM5-1B-Q8_0.gguf --model-type minicpm5
+
+# Inkling-2-Mini (fetch with `./data/crane-model-download --model inkling-2-mini-gguf --path ~/models`;
+# add `--model inkling-2-mini-dspark` for the drafter). ~31 tok/s decode on an Arc Pro B70 (SYCL).
+cargo run --bin inkling2_simple --release --features sycl -- \
+    ~/models/llm/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf \
+    "Write a Rust function that reverses a string."
+# With speculative decoding: DSPARK=~/models/llm/Inkling-2-Mini cargo run --bin inkling2_simple ...
 
 # MiniCPM-o-4.5 full-duplex live audio chat — start the server first...
 cargo run -p crane-serve --features cuda --release --bin crane-serve -- -m /path/to/MiniCPM-o-4_5 --model-type minicpmo

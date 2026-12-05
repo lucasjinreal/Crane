@@ -28,9 +28,29 @@ unsafe extern "C" {
         packed: *const c_void,
         expert_stride: usize,
         ids: *const c_void,
+        scales: *const c_void,
         x_div: i32,
         input: *const c_void,
         output: *mut c_void,
+        pairs: i32,
+        out_rows: i32,
+        cols: i32,
+    ) -> i32;
+
+    fn crane_iq_matvec_grouped_sycl(
+        queue: *mut c_void,
+        ty: i32,
+        dtype: i32,
+        in_dtype: i32,
+        packed: *const c_void,
+        expert_stride: usize,
+        n_experts: i32,
+        ids: *const c_void,
+        scales: *const c_void,
+        x_div: i32,
+        input: *const c_void,
+        output: *mut c_void,
+        plan: *mut c_void,
         pairs: i32,
         out_rows: i32,
         cols: i32,
@@ -43,6 +63,7 @@ unsafe extern "C" {
         packed: *const c_void,
         expert_stride: usize,
         ids: *const c_void,
+        scales: *const c_void,
         n_mats: i32,
         output: *mut c_void,
         n_rows: i32,
@@ -62,6 +83,8 @@ fn type_tag(ty: IQuantType) -> i32 {
         IQuantType::Q4K => 6,
         IQuantType::Q5K => 7,
         IQuantType::Q6K => 8,
+        IQuantType::Nvfp4 => 9,
+        IQuantType::Q8_0 => 10,
     }
 }
 
@@ -80,6 +103,36 @@ fn byte_ptr(storage: &Storage, byte_offset: usize, name: &str) -> Result<*const 
         },
         _ => candle_core::bail!("i-quant SYCL kernel: {name} must be a sycl tensor"),
     }
+}
+
+/// Device pointer to optional per-expert `F32` scales (null when `None`).
+fn scales_ptr<S: std::ops::Deref<Target = Storage>>(
+    scales: Option<&(S, &candle_core::Layout)>,
+) -> Result<*const c_void> {
+    match scales {
+        Some((storage, layout)) => byte_ptr(
+            storage,
+            layout.start_offset() * DType::F32.size_in_bytes(),
+            "expert scales",
+        ),
+        None => Ok(std::ptr::null()),
+    }
+}
+
+/// `scales` as a contiguous `F32` vector, checked against the expert count.
+fn checked_scales(scales: Option<&Tensor>) -> Result<Option<Tensor>> {
+    scales
+        .map(|t| {
+            if t.dtype() != DType::F32 || t.rank() != 1 {
+                candle_core::bail!(
+                    "expert scales must be F32 [experts], got {:?} {:?}",
+                    t.dtype(),
+                    t.dims()
+                )
+            }
+            t.contiguous()
+        })
+        .transpose()
 }
 
 fn to_i32(n: usize, what: &str) -> Result<i32> {
@@ -111,6 +164,7 @@ pub fn matvec(
         packed,
         ty,
         None,
+        None,
         1,
         rows,
         output_rows,
@@ -129,6 +183,7 @@ pub fn matvec(
 ///
 /// `ids` is `U32` on the same device and never read on the host. Prefill-sized
 /// routings take [`super::GemmPlan`] instead (see `IQuantExperts`).
+/// `scales` (`F32 [experts]`, optional) multiplies each expert's output.
 ///
 /// # Errors
 ///
@@ -140,6 +195,7 @@ pub fn matvec_indexed(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     x_div: usize,
     output_rows: usize,
     cols: usize,
@@ -150,11 +206,25 @@ pub fn matvec_indexed(
     }
     let ids = ids.flatten_all()?.contiguous()?;
     let pairs = ids.elem_count();
+    if pairs >= GROUPED_MIN_PAIRS {
+        return matvec_grouped(
+            input,
+            packed,
+            ty,
+            &ids,
+            scales,
+            x_div,
+            output_rows,
+            cols,
+            out_dtype,
+        );
+    }
     launch_matvec(
         input,
         packed,
         ty,
         Some(&ids),
+        scales,
         x_div,
         pairs,
         output_rows,
@@ -169,6 +239,7 @@ fn launch_matvec(
     packed: &Tensor,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     x_div: usize,
     pairs: usize,
     output_rows: usize,
@@ -208,6 +279,9 @@ fn launch_matvec(
         )?,
         None => std::ptr::null(),
     };
+    let scales = checked_scales(scales)?;
+    let scales_storage = scales.as_ref().map(Tensor::storage_and_layout);
+    let scales_p = scales_ptr(scales_storage.as_ref())?;
 
     let out_el = pairs * output_rows;
     let out_buf = dev.alloc_bytes(out_el * out_dtype.size_in_bytes())?;
@@ -221,6 +295,7 @@ fn launch_matvec(
             packed_ptr,
             expert_stride,
             ids_ptr,
+            scales_p,
             to_i32(x_div.max(1), "x_div")?,
             input_ptr,
             out_buf.as_mut_ptr(),
@@ -232,6 +307,7 @@ fn launch_matvec(
     drop(input_storage);
     drop(packed_storage);
     drop(ids_storage);
+    drop(scales_storage);
     if status != 0 {
         candle_core::bail!("crane_iq_matvec_sycl failed (status {status})");
     }
@@ -242,6 +318,64 @@ fn launch_matvec(
         BackpropOp::none(),
         false,
     ))
+}
+
+/// From this many pairs (two tokens at top-8) the by-id matvec groups pairs by
+/// expert, decoding each expert's weights once per batch of up to 16 of its
+/// pairs instead of once per pair: speculative verification and short
+/// prefills route most tokens' experts more than once.
+const GROUPED_MIN_PAIRS: usize = 16;
+
+/// [`matvec_indexed`] grouped by expert (`crane_iq_matvec_grouped_sycl`).
+#[allow(clippy::too_many_arguments)]
+fn matvec_grouped(
+    input: &Tensor,
+    packed: &Tensor,
+    ty: IQuantType,
+    ids: &Tensor,
+    scales: Option<&Tensor>,
+    x_div: usize,
+    output_rows: usize,
+    cols: usize,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use crate::ops::sycl_util::{Output, check, ptr, queue};
+
+    let in_dtype = if input.dtype() == DType::F16 {
+        DType::F16
+    } else {
+        DType::F32
+    };
+    let input = input.to_dtype(in_dtype)?.contiguous()?;
+    let expert_stride = output_rows * (cols / ty.block_size()) * ty.block_bytes();
+    let n_experts = packed.elem_count() * packed.dtype().size_in_bytes() / expert_stride;
+    let scales = checked_scales(scales)?;
+    let pairs = ids.elem_count();
+    let out = Output::new(&input, (pairs, output_rows), out_dtype)?;
+    let plan = Output::new(&input, 2 + 3 * n_experts + pairs, DType::U32)?;
+    let status = unsafe {
+        crane_iq_matvec_grouped_sycl(
+            queue(&input)?,
+            type_tag(ty),
+            dtype_tag(out_dtype)?,
+            dtype_tag(in_dtype)?,
+            ptr(packed)?,
+            expert_stride,
+            to_i32(n_experts, "experts")?,
+            ptr(ids)?,
+            scales.as_ref().map_or(Ok(std::ptr::null()), ptr)?,
+            to_i32(x_div.max(1), "x_div")?,
+            ptr(&input)?,
+            out.ptr(),
+            plan.ptr(),
+            to_i32(pairs, "matvec rows")?,
+            to_i32(output_rows, "matvec output rows")?,
+            to_i32(cols, "matvec cols")?,
+        )
+    };
+    check("crane_iq_matvec_grouped_sycl", status)?;
+    drop(plan);
+    out.into_tensor(&input)
 }
 
 /// Expand weight rows `row_start..row_start + n_rows` of a packed `[_, cols]`
@@ -265,6 +399,7 @@ pub fn dequantize(
         row_start * row_bytes,
         ty,
         None,
+        None,
         1,
         n_rows,
         cols,
@@ -275,7 +410,7 @@ pub fn dequantize(
 
 /// Decode experts `ids` (`U32`, on the device) of a packed `[experts, rows,
 /// cols]` tensor into a dense `[ids.len(), rows, cols]` tensor of `dtype`,
-/// in one launch.
+/// in one launch, each multiplied by its `scales` entry when given.
 ///
 /// # Errors
 ///
@@ -285,12 +420,13 @@ pub fn dequantize_experts(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     rows: usize,
     cols: usize,
     dtype: DType,
 ) -> Result<Tensor> {
     let n = ids.elem_count();
-    launch_dequant(packed, 0, ty, Some(ids), n, rows, cols, dtype)?.reshape((n, rows, cols))
+    launch_dequant(packed, 0, ty, Some(ids), scales, n, rows, cols, dtype)?.reshape((n, rows, cols))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -299,6 +435,7 @@ fn launch_dequant(
     byte_offset: usize,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     n_mats: usize,
     n_rows: usize,
     cols: usize,
@@ -325,6 +462,9 @@ fn launch_dequant(
         )?,
         None => std::ptr::null(),
     };
+    let scales = checked_scales(scales)?;
+    let scales_storage = scales.as_ref().map(Tensor::storage_and_layout);
+    let scales_p = scales_ptr(scales_storage.as_ref())?;
 
     let out_el = n_mats * n_rows * cols;
     let out_buf = dev.alloc_bytes(out_el * dtype.size_in_bytes())?;
@@ -336,6 +476,7 @@ fn launch_dequant(
             packed_ptr,
             expert_stride,
             ids_ptr,
+            scales_p,
             to_i32(n_mats, "dequantize matrices")?,
             out_buf.as_mut_ptr(),
             to_i32(n_rows, "dequantize rows")?,
@@ -344,6 +485,7 @@ fn launch_dequant(
     };
     drop(packed_storage);
     drop(ids_storage);
+    drop(scales_storage);
     if status != 0 {
         candle_core::bail!("crane_iq_dequant_sycl failed (status {status})");
     }

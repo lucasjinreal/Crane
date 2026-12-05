@@ -69,6 +69,7 @@ pub fn matvec(
                 packed,
                 ty,
                 None,
+                None,
                 1,
                 rows,
                 output_rows,
@@ -221,6 +222,7 @@ pub fn dequantize(
             PackedSource::Tensor(packed, row_start * row_bytes),
             ty,
             None,
+            None,
             1,
             n_rows,
             cols,
@@ -307,6 +309,8 @@ fn type_tag(ty: IQuantType) -> &'static str {
         IQuantType::Q4K => "q4_k",
         IQuantType::Q5K => "q5_k",
         IQuantType::Q6K => "q6_k",
+        IQuantType::Nvfp4 => "nvfp4",
+        IQuantType::Q8_0 => "q8_0",
     }
 }
 
@@ -332,6 +336,30 @@ fn ids_slice(ids: &Tensor) -> Result<(StorageRef<'_>, usize)> {
     Ok((storage, layout.start_offset()))
 }
 
+/// Optional per-expert `F32` scales, contiguous, or (`None`) a one-element
+/// placeholder buffer the kernel never reads (`has_scales = 0`).
+#[allow(clippy::type_complexity)]
+fn scales_arg(
+    scales: Option<&Tensor>,
+    dev: &CudaDevice,
+) -> Result<(
+    Option<Tensor>,
+    Option<candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>>,
+)> {
+    match scales {
+        Some(t) => {
+            if t.dtype() != DType::F32
+                || t.rank() != 1
+                || !matches!(t.device(), candle_core::Device::Cuda(_))
+            {
+                bail!("expert scales must be a CUDA F32 [experts] tensor")
+            }
+            Ok((Some(t.contiguous()?), None))
+        },
+        None => Ok((None, Some(dev.alloc_zeros::<f32>(1)?))),
+    }
+}
+
 /// `MoE` matmul by expert id: for each of the `ids.len()` pairs `p`, row `p`
 /// of the result is expert `ids[p]`'s `[output_rows, cols]` matrix (from the
 /// packed `[experts, output_rows, cols]` tensor) times activation row
@@ -350,6 +378,7 @@ pub fn matvec_indexed(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     x_div: usize,
     output_rows: usize,
     cols: usize,
@@ -365,6 +394,7 @@ pub fn matvec_indexed(
         packed,
         ty,
         Some(&ids),
+        scales,
         x_div,
         pairs,
         output_rows,
@@ -379,6 +409,7 @@ fn launch_matvec(
     packed: &Tensor,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     x_div: usize,
     pairs: usize,
     output_rows: usize,
@@ -391,6 +422,7 @@ fn launch_matvec(
             packed,
             ty,
             ids,
+            scales,
             x_div,
             pairs,
             output_rows,
@@ -402,6 +434,7 @@ fn launch_matvec(
             packed,
             ty,
             ids,
+            scales,
             x_div,
             pairs,
             output_rows,
@@ -413,6 +446,7 @@ fn launch_matvec(
             packed,
             ty,
             ids,
+            scales,
             x_div,
             pairs,
             output_rows,
@@ -429,6 +463,7 @@ fn launch_matvec_as<T: CudaDType + DeviceRepr>(
     packed: &Tensor,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     x_div: usize,
     pairs: usize,
     output_rows: usize,
@@ -475,6 +510,19 @@ fn launch_matvec_as<T: CudaDType + DeviceRepr>(
         (None, Some(d)) => d.slice(..),
         (None, None) => unreachable!(),
     };
+    let (scales_t, scales_dummy) = scales_arg(scales, &dev)?;
+    let scales_guard = scales_t.as_ref().map(Tensor::storage_and_layout);
+    let scales_view = match (&scales_guard, &scales_dummy) {
+        (Some((storage, layout)), _) => {
+            let Storage::Cuda(cuda) = &**storage else {
+                unreachable!()
+            };
+            cuda.as_cuda_slice::<f32>()?.slice(layout.start_offset()..)
+        },
+        (None, Some(d)) => d.slice(..),
+        (None, None) => unreachable!(),
+    };
+    let has_scales = i32::from(scales.is_some());
 
     let config = LaunchConfig {
         grid_dim: (
@@ -496,10 +544,13 @@ fn launch_matvec_as<T: CudaDType + DeviceRepr>(
     builder.arg(&out_rows_i);
     builder.arg(&cols_i);
     builder.arg(&has_ids);
+    builder.arg(&scales_view);
+    builder.arg(&has_scales);
     unsafe { builder.launch(config) }.w()?;
     drop(input_storage);
     drop(packed_storage);
     drop(ids_guard);
+    drop(scales_guard);
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(output_buf, dev)),
         (pairs, output_rows),
@@ -524,16 +575,21 @@ fn launch_dequant(
     packed: PackedSource<'_>,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     n_mats: usize,
     n_rows: usize,
     cols: usize,
     dtype: DType,
 ) -> Result<Tensor> {
     match dtype {
-        DType::F32 => launch_dequant_as::<f32>(packed, ty, ids, n_mats, n_rows, cols, dtype),
-        DType::F16 => launch_dequant_as::<half::f16>(packed, ty, ids, n_mats, n_rows, cols, dtype),
+        DType::F32 => {
+            launch_dequant_as::<f32>(packed, ty, ids, scales, n_mats, n_rows, cols, dtype)
+        },
+        DType::F16 => {
+            launch_dequant_as::<half::f16>(packed, ty, ids, scales, n_mats, n_rows, cols, dtype)
+        },
         DType::BF16 => {
-            launch_dequant_as::<half::bf16>(packed, ty, ids, n_mats, n_rows, cols, dtype)
+            launch_dequant_as::<half::bf16>(packed, ty, ids, scales, n_mats, n_rows, cols, dtype)
         },
         other => bail!("i-quant dequantize: unsupported output dtype {other:?}"),
     }
@@ -544,6 +600,7 @@ fn launch_dequant_as<T: CudaDType + DeviceRepr>(
     packed: PackedSource<'_>,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     n_mats: usize,
     n_rows: usize,
     cols: usize,
@@ -594,6 +651,19 @@ fn launch_dequant_as<T: CudaDType + DeviceRepr>(
         (None, Some(d)) => d.slice(..),
         (None, None) => unreachable!(),
     };
+    let (scales_t, scales_dummy) = scales_arg(scales, &dev)?;
+    let scales_guard = scales_t.as_ref().map(Tensor::storage_and_layout);
+    let scales_view = match (&scales_guard, &scales_dummy) {
+        (Some((storage, layout)), _) => {
+            let Storage::Cuda(cuda) = &**storage else {
+                unreachable!()
+            };
+            cuda.as_cuda_slice::<f32>()?.slice(layout.start_offset()..)
+        },
+        (None, Some(d)) => d.slice(..),
+        (None, None) => unreachable!(),
+    };
+    let has_scales = i32::from(scales.is_some());
 
     let chunks = cols / 32;
     let config = LaunchConfig {
@@ -620,10 +690,13 @@ fn launch_dequant_as<T: CudaDType + DeviceRepr>(
     builder.arg(&n_rows_i);
     builder.arg(&cols_i);
     builder.arg(&has_ids);
+    builder.arg(&scales_view);
+    builder.arg(&has_scales);
     unsafe { builder.launch(config) }.w()?;
     drop(packed_view);
     drop(packed_guard);
     drop(ids_guard);
+    drop(scales_guard);
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(output_buf, dev)),
         (n_mats * n_rows, cols),
@@ -644,6 +717,7 @@ pub fn dequantize_experts(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     rows: usize,
     cols: usize,
     dtype: DType,
@@ -653,6 +727,7 @@ pub fn dequantize_experts(
         PackedSource::Tensor(packed, 0),
         ty,
         Some(ids),
+        scales,
         n,
         rows,
         cols,
@@ -692,6 +767,7 @@ pub fn dequantize_qtensor_experts(
         PackedSource::Raw(dev, ptr),
         ty,
         Some(ids),
+        None,
         n,
         rows,
         cols,

@@ -35,6 +35,13 @@ const QK_K: usize = 256;
 const QK4_NL: usize = 32;
 /// Block size of `Q2_0`.
 const QK2_0: usize = 64;
+/// Block size of `NVFP4`, and of its sub-blocks sharing one scale.
+const QK_NVFP4: usize = 64;
+const QK_NVFP4_SUB: usize = 16;
+
+/// E2M1 values, doubled (ggml `kvalues_mxfp4`); the UE4M3 scale decode
+/// halves them back (see [`ue4m3_to_f32`]).
+const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// The non-linear 4-bit codebook shared by `IQ4_NL` and `IQ4_XS`.
 const KVALUES_IQ4NL: [i8; 16] = [
@@ -63,6 +70,12 @@ pub enum IQuantType {
     /// ggml type 42: 64-value blocks, `f16` scale + 2-bit codes mapping to
     /// `{-1, 0, 1, 2}`. Not an i-quant, but likewise unknown to Candle.
     Q2_0,
+    /// ggml type 40: 64-value blocks of four 16-value sub-blocks, each with an
+    /// unsigned E4M3 scale, then 32 bytes of 4-bit E2M1 values (sub-block
+    /// `s` holds its first 8 values in the low nibbles of bytes `8s..8s+8`,
+    /// the next 8 in the high nibbles). Checkpoints add a per-tensor (per
+    /// expert) scale, which is not part of the blocks.
+    Nvfp4,
     /// ggml type 12: 256-value super-blocks, `f16` scale and min, eight
     /// 6-bit sub-block scale/min pairs and 128 bytes of 4-bit values.
     Q4K,
@@ -72,6 +85,10 @@ pub enum IQuantType {
     /// then high bit pairs), sixteen `i8` sub-block scales and a trailing
     /// `f16` scale.
     Q6K,
+    /// ggml type 8: 32-value blocks, `f16` scale + 32 `i8` values. Candle
+    /// parses it; packed only for `MoE` experts that must run by expert id
+    /// (see [`Self::from_packed_expert_dtype`]).
+    Q8_0,
 }
 
 impl IQuantType {
@@ -83,6 +100,7 @@ impl IQuantType {
             21 => Some(Self::Iq3S),
             22 => Some(Self::Iq2S),
             23 => Some(Self::Iq4Xs),
+            40 => Some(Self::Nvfp4),
             42 => Some(Self::Q2_0),
             _ => None,
         }
@@ -101,6 +119,18 @@ impl IQuantType {
         }
     }
 
+    /// Every Candle-parsed type packed experts can be kept in: the
+    /// k-quants of [`Self::from_k_quant`] plus `Q8_0`. Only `MoE` blocks that
+    /// need the by-id path (per-expert scales, non-`SwiGLU` activations, see
+    /// `SparseMoeBlock`) use `Q8_0` experts packed.
+    #[must_use]
+    pub fn from_packed_expert_dtype(dtype: GgmlDType) -> Option<Self> {
+        match dtype {
+            GgmlDType::Q8_0 => Some(Self::Q8_0),
+            other => Self::from_k_quant(other),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Iq4Nl => "IQ4_NL",
@@ -109,9 +139,11 @@ impl IQuantType {
             Self::Iq3Xxs => "IQ3_XXS",
             Self::Iq3S => "IQ3_S",
             Self::Q2_0 => "Q2_0",
+            Self::Nvfp4 => "NVFP4",
             Self::Q4K => "Q4_K",
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
+            Self::Q8_0 => "Q8_0",
         }
     }
 
@@ -140,8 +172,9 @@ impl IQuantType {
     /// Number of weights per block.
     pub fn block_size(self) -> usize {
         match self {
-            Self::Iq4Nl => QK4_NL,
+            Self::Iq4Nl | Self::Q8_0 => QK4_NL,
             Self::Q2_0 => QK2_0,
+            Self::Nvfp4 => QK_NVFP4,
             Self::Iq4Xs
             | Self::Iq2S
             | Self::Iq3Xxs
@@ -161,9 +194,11 @@ impl IQuantType {
             Self::Iq3Xxs => 2 + 3 * QK_K / 8,
             Self::Iq3S => 2 + 13 * QK_K / 32 + QK_K / 64,
             Self::Q2_0 => 2 + QK2_0 / 4,
+            Self::Nvfp4 => QK_NVFP4 / QK_NVFP4_SUB + QK_NVFP4 / 2,
             Self::Q4K => 2 + 2 + 12 + QK_K / 2,
             Self::Q5K => 2 + 2 + 12 + QK_K / 8 + QK_K / 2,
             Self::Q6K => QK_K / 2 + QK_K / 4 + QK_K / 16 + 2,
+            Self::Q8_0 => 2 + QK4_NL,
         }
     }
 
@@ -180,9 +215,11 @@ impl IQuantType {
             Self::Iq3Xxs => dequantize_iq3_xxs(blocks, out),
             Self::Iq3S => dequantize_iq3_s(blocks, out),
             Self::Q2_0 => dequantize_q2_0(blocks, out),
+            Self::Nvfp4 => dequantize_nvfp4(blocks, out),
             Self::Q4K => dequantize_k_quant(GgmlDType::Q4K, blocks, out),
             Self::Q5K => dequantize_k_quant(GgmlDType::Q5K, blocks, out),
             Self::Q6K => dequantize_k_quant(GgmlDType::Q6K, blocks, out),
+            Self::Q8_0 => dequantize_k_quant(GgmlDType::Q8_0, blocks, out),
         }
     }
 }
@@ -208,6 +245,7 @@ pub fn ggml_type_name(id: u32) -> Option<&'static str> {
         34 => "TQ1_0",
         35 => "TQ2_0",
         39 => "MXFP4",
+        40 => "NVFP4",
         42 => "Q2_0",
         _ => return None,
     })
@@ -387,6 +425,41 @@ fn dequantize_q2_0(blocks: &[u8], out: &mut [f32]) {
     }
 }
 
+/// ggml `ggml_ue4m3_to_fp32`: an unsigned E4M3 scale (bias 7, subnormals
+/// below exponent 1), halved to undo [`KVALUES_FP4`]'s doubling. Like ggml,
+/// `0x7F` (NaN in E4M3) decodes to zero and the top bit is ignored.
+fn ue4m3_to_f32(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let exp = i32::from((x >> 3) & 0xF);
+    let man = f32::from(x & 0x7);
+    let raw = if exp == 0 {
+        man * 2f32.powi(-9)
+    } else {
+        (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    };
+    raw * 0.5
+}
+
+fn dequantize_nvfp4(blocks: &[u8], out: &mut [f32]) {
+    let n_sub = QK_NVFP4 / QK_NVFP4_SUB;
+    for (block, y) in blocks
+        .chunks_exact(n_sub + QK_NVFP4 / 2)
+        .zip(out.chunks_exact_mut(QK_NVFP4))
+    {
+        let (scales, qs) = block.split_at(n_sub);
+        for (s, ys) in y.chunks_exact_mut(QK_NVFP4_SUB).enumerate() {
+            let d = ue4m3_to_f32(scales[s]);
+            let half = QK_NVFP4_SUB / 2;
+            for (j, &q) in qs[s * half..(s + 1) * half].iter().enumerate() {
+                ys[j] = f32::from(KVALUES_FP4[usize::from(q & 0x0F)]) * d;
+                ys[j + half] = f32::from(KVALUES_FP4[usize::from(q >> 4)]) * d;
+            }
+        }
+    }
+}
+
 /// Whether linear layers keep i-quant weights packed and run them through
 /// the native kernels (CUDA / SYCL / Metal / `ROCm`). True unless
 /// `CRANE_IQ_REQUANT` names an explicit target, which forces re-quantization
@@ -499,15 +572,15 @@ pub fn requantize(
 /// Largest input-row count served by the decode matvec kernel; bigger
 /// batches dequantize weight chunks and use a regular matmul.
 #[cfg_attr(
-    not(any(
-        feature = "cuda",
-        feature = "sycl",
-        feature = "metal",
-        feature = "rocm"
-    )),
+    not(any(feature = "cuda", feature = "metal", feature = "rocm")),
     allow(dead_code)
 )]
 const MATVEC_MAX_ROWS: usize = 8;
+/// The SYCL matvec shares each decoded weight chunk across up to this many
+/// input rows (`matvec_rows_launch` in `kernels/sycl/quant_iq.cpp`), so it
+/// beats dequantize + GEMM further: speculative verification feeds ~8-16.
+#[cfg(feature = "sycl")]
+const SYCL_MATVEC_MAX_ROWS: usize = 16;
 /// Upper bound on the transient dense weight chunk built during prefill.
 const PREFILL_CHUNK_BYTES: usize = 256 << 20;
 
@@ -728,7 +801,7 @@ impl IQuantLinear {
         #[cfg(feature = "sycl")]
         if xs.device().is_sycl() && matches!(out_dtype, DType::F32 | DType::F16) {
             use crate::ops::quant_iq::sycl;
-            if n <= MATVEC_MAX_ROWS {
+            if n <= SYCL_MATVEC_MAX_ROWS {
                 let x = xs.reshape((n, self.cols))?;
                 let y = sycl::matvec(&x, &self.packed, self.ty, self.rows, self.cols, out_dtype)?;
                 return y.reshape(out_dims);
@@ -833,6 +906,10 @@ pub struct IQuantExperts {
     experts: usize,
     rows: usize,
     cols: usize,
+    /// Per-expert output scale, `F32 [experts]` on the packed tensor's
+    /// device: NVFP4 checkpoints' second-level (per-tensor) scale. The
+    /// kernels apply it as they decode, so f16 outputs stay in range.
+    scales: Option<Tensor>,
 }
 
 impl IQuantExperts {
@@ -869,7 +946,23 @@ impl IQuantExperts {
             experts,
             rows,
             cols,
+            scales: None,
         })
+    }
+
+    /// Multiply expert `e`'s output by `scales[e]` (one entry per expert).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `scales` does not have one entry per expert or
+    /// the upload fails.
+    pub fn with_scales(mut self, scales: Vec<f32>) -> Result<Self> {
+        if scales.len() != self.experts {
+            bail!("{} scales for {} experts", scales.len(), self.experts)
+        }
+        let device = self.packed.device().clone();
+        self.scales = Some(Tensor::from_vec(scales, self.experts, &device)?);
+        Ok(self)
     }
 
     #[must_use]
@@ -1023,6 +1116,7 @@ impl IQuantExperts {
                 packed,
                 ty,
                 ids,
+                self.scales.as_ref(),
                 rows,
                 cols,
                 DType::F16,
@@ -1034,6 +1128,7 @@ impl IQuantExperts {
                 packed,
                 ty,
                 ids,
+                self.scales.as_ref(),
                 rows,
                 cols,
                 DType::F16,
@@ -1045,6 +1140,7 @@ impl IQuantExperts {
                 packed,
                 ty,
                 ids,
+                self.scales.as_ref(),
                 rows,
                 cols,
                 DType::F16,
@@ -1056,6 +1152,7 @@ impl IQuantExperts {
                 packed,
                 ty,
                 ids,
+                self.scales.as_ref(),
                 rows,
                 cols,
                 DType::F16,
@@ -1070,7 +1167,8 @@ impl IQuantExperts {
 
     /// For each pair `p` of `ids` (`U32`, any shape, flattened), expert
     /// `ids[p]` applied to row `p / x_div` of `xs` (`[_, cols]`). Returns
-    /// `[pairs, rows]` in F32.
+    /// `[pairs, rows]` in F32, times the expert's scale when set
+    /// ([`Self::with_scales`]).
     ///
     /// For a token's gate/up projections, every routed expert reads the same
     /// token row (`x_div = top_k`); for down, each pair has its own row
@@ -1105,6 +1203,7 @@ impl IQuantExperts {
                 &self.packed,
                 self.ty,
                 &ids.to_device(self.packed.device())?,
+                self.scales.as_ref(),
                 x_div,
                 self.rows,
                 self.cols,
@@ -1118,6 +1217,7 @@ impl IQuantExperts {
                 &self.packed,
                 self.ty,
                 &ids.to_device(self.packed.device())?,
+                self.scales.as_ref(),
                 x_div,
                 self.rows,
                 self.cols,
@@ -1133,6 +1233,7 @@ impl IQuantExperts {
                 &self.packed,
                 self.ty,
                 &ids.to_device(self.packed.device())?,
+                self.scales.as_ref(),
                 x_div,
                 self.rows,
                 self.cols,
@@ -1146,6 +1247,7 @@ impl IQuantExperts {
                 &self.packed,
                 self.ty,
                 &ids.to_device(self.packed.device())?,
+                self.scales.as_ref(),
                 x_div,
                 self.rows,
                 self.cols,
@@ -1162,6 +1264,11 @@ impl IQuantExperts {
             bail!("expert id {bad} out of range for {} experts", self.experts)
         }
         let bytes = self.packed.to_device(&Device::Cpu)?.to_vec1::<u8>()?;
+        let scales = self
+            .scales
+            .as_ref()
+            .map(|s| s.to_device(&Device::Cpu)?.to_vec1::<f32>())
+            .transpose()?;
         let xs = xs.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
         let expert_bytes = self.rows * (self.cols / self.ty.block_size()) * self.ty.block_bytes();
         let x_div = x_div.max(1);
@@ -1179,6 +1286,10 @@ impl IQuantExperts {
             let start = expert * expert_bytes;
             self.ty
                 .dequantize(&bytes[start..start + expert_bytes], &mut weights);
+            if let Some(scales) = &scales {
+                let s = scales[expert];
+                weights.iter_mut().for_each(|w| *w *= s);
+            }
             let w = Tensor::from_slice(&weights, (self.rows, self.cols), &Device::Cpu)?;
             let x_rows: Vec<u32> = pairs
                 .iter()
@@ -1253,6 +1364,33 @@ mod tests {
         }
     }
 
+    /// NVFP4's quirks, worked by hand from ggml `dequantize_row_nvfp4`: the
+    /// UE4M3 scale is halved (the E2M1 table is doubled), `0x7F` and the
+    /// sign bit decode to zero scale, and each 16-value sub-block takes its
+    /// first 8 values from low nibbles, the next 8 from high nibbles.
+    #[test]
+    fn nvfp4_decodes_scales_and_nibbles() {
+        // Scales: 0x38 = 2^0 -> 0.5; 0x41 = 1.125 * 2^1 -> 1.125;
+        // 0x7F (E4M3 NaN) -> 0; 0x81 = sign bit + subnormal 1 * 2^-9 -> 2^-10.
+        let mut block = vec![0x38, 0x41, 0x7F, 0x81];
+        block.extend((0u8..32).map(|j| (j % 16) | ((15 - j % 16) << 4)));
+        let mut out = [0f32; 64];
+        IQuantType::Nvfp4.dequantize(&block, &mut out);
+        let fp4 = |n: usize| f32::from(KVALUES_FP4[n]);
+        for j in 0..8 {
+            // Sub-block 0 reads bytes 0..8: low nibble j, high nibble 15 - j.
+            assert_eq!(out[j], fp4(j) * 0.5);
+            assert_eq!(out[j + 8], fp4(15 - j) * 0.5);
+            // Sub-block 1 reads bytes 8..16: low nibble 8 + j.
+            assert_eq!(out[16 + j], fp4(8 + j) * 1.125);
+            assert_eq!(out[16 + j + 8], fp4(7 - j) * 1.125);
+            assert_eq!(out[32 + j], 0.0);
+            // Sub-block 3 reads bytes 24..32: low nibble 8 + j again.
+            assert_eq!(out[48 + j], fp4(8 + j) * 2f32.powi(-10));
+        }
+        assert_eq!(out[7], 6.0, "nibble 7 is E2M1 6.0 (12 halved)");
+    }
+
     #[test]
     fn requantize_round_trips_close_to_source() -> Result<()> {
         let (rows, cols) = (8, 512);
@@ -1298,6 +1436,7 @@ mod tests {
             (IQuantType::Iq2S, 0x64b8_eb76_e4bd_5c65),
             (IQuantType::Iq3Xxs, 0x1601_7df6_6e77_ba3d),
             (IQuantType::Iq3S, 0x22f2_7fcc_d250_cd35),
+            (IQuantType::Nvfp4, 0x020a_cd6f_6d4f_6325),
         ] {
             let blocks = random_blocks(ty, 64, 12345);
             let mut out = vec![0f32; 64 * ty.block_size()];
@@ -1319,6 +1458,7 @@ mod tests {
             IQuantType::Iq3Xxs,
             IQuantType::Iq3S,
             IQuantType::Q2_0,
+            IQuantType::Nvfp4,
         ] {
             let packed = random_blocks(ty, rows * cols / ty.block_size(), 7);
             let mut w = vec![0f32; rows * cols];
@@ -1404,6 +1544,7 @@ mod tests {
             (IQuantType::Iq3Xxs, 37, 768),
             (IQuantType::Iq3S, 37, 2560),
             (IQuantType::Q2_0, 37, 640),
+            (IQuantType::Nvfp4, 37, 2304),
             (IQuantType::Iq4Nl, 21, 640),
             (IQuantType::Q4K, 37, 512),
             (IQuantType::Q5K, 37, 768),
@@ -1483,15 +1624,19 @@ mod tests {
             (IQuantType::Iq3Xxs, 37, 768),
             (IQuantType::Iq3S, 37, 2560),
             (IQuantType::Q2_0, 37, 640),
+            (IQuantType::Nvfp4, 37, 2304),
             (IQuantType::Iq4Nl, 21, 640),
             (IQuantType::Q4K, 37, 512),
             (IQuantType::Q5K, 37, 768),
             (IQuantType::Q6K, 37, 512),
+            (IQuantType::Q8_0, 37, 512),
         ] {
             let packed = random_blocks(ty, rows * cols / ty.block_size(), rows as u32 * 31);
             let cpu = IQuantLinear::new(ty, packed.clone(), rows, cols, &Device::Cpu)?;
             let gpu = IQuantLinear::new(ty, packed, rows, cols, &sycl)?;
-            for n in [1usize, 3, 4, 7, 9, 33] {
+            // 2..=16 rows share each decoded chunk (`matvec_rows_launch`);
+            // 17 and 33 take dequantize + GEMM.
+            for n in [1usize, 3, 4, 7, 9, 16, 17, 33] {
                 let x = Tensor::randn(0f32, 1.0, (n, cols), &Device::Cpu)?;
                 let want = cpu.forward(&x)?;
                 let scale = want.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
@@ -1542,6 +1687,7 @@ mod tests {
             (IQuantType::Iq3Xxs, 19, 768),
             (IQuantType::Iq3S, 37, 256),
             (IQuantType::Q2_0, 19, 320),
+            (IQuantType::Nvfp4, 19, 320),
         ] {
             let packed = random_blocks(ty, rows * cols / ty.block_size(), rows as u32 * 31);
             let cpu = IQuantLinear::new(ty, packed.clone(), rows, cols, &Device::Cpu)?;
@@ -1650,8 +1796,9 @@ mod tests {
         Ok(())
     }
 
-    /// All six types, in shapes like Flash-Next's experts (`[e, 64, 512]`
-    /// gate/up-like, `[e, 96, 640]` down-like), 5 experts, top-3 routing.
+    /// Every type, in shapes like Flash-Next's experts (`[e, 64, 512]`
+    /// gate/up-like, `[e, 96, 640]` down-like; NVFP4 like Inkling 2's down,
+    /// `[e, 96, 1152]`), 5 experts, top-3 routing.
     fn expert_cases() -> Vec<(IQuantType, usize, usize)> {
         vec![
             (IQuantType::Iq4Xs, 64, 512),
@@ -1660,6 +1807,8 @@ mod tests {
             (IQuantType::Iq3S, 64, 512),
             (IQuantType::Iq4Nl, 96, 640),
             (IQuantType::Q2_0, 96, 640),
+            (IQuantType::Nvfp4, 96, 1152),
+            (IQuantType::Q8_0, 64, 512),
             (IQuantType::Q4K, 64, 512),
             (IQuantType::Q5K, 64, 768),
             (IQuantType::Q6K, 64, 512),
@@ -1697,6 +1846,36 @@ mod tests {
                     diff / scale
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// [`IQuantExperts::with_scales`] multiplies each pair's output by its
+    /// expert's scale (CPU path), and rejects a wrong-length scale vector.
+    #[test]
+    fn cpu_expert_scales_multiply_each_expert_output() -> Result<()> {
+        let (experts, top_k, tokens) = (5usize, 3usize, 4usize);
+        let (ty, rows, cols) = (IQuantType::Nvfp4, 96usize, 1152usize);
+        let ids: Vec<u32> = (0..tokens * top_k)
+            .map(|p| ((p * 7 + 2) % experts) as u32)
+            .collect();
+        let ids_t = Tensor::new(ids.as_slice(), &Device::Cpu)?;
+        let packed = random_blocks(ty, experts * rows * cols / ty.block_size(), 5);
+        let plain = IQuantExperts::new(ty, packed, [experts, rows, cols], &Device::Cpu)?;
+        assert!(plain.clone().with_scales(vec![1.0; experts - 1]).is_err());
+        let scales = test_scales(ty, experts);
+        let scaled = plain.clone().with_scales(scales.clone())?;
+        let x = Tensor::randn(0f32, 1.0, (tokens, cols), &Device::Cpu)?;
+        let base = plain.forward_indexed(&x, &ids_t, top_k)?;
+        let got = scaled.forward_indexed(&x, &ids_t, top_k)?;
+        for (p, &e) in ids.iter().enumerate() {
+            let want = (base.narrow(0, p, 1)? * f64::from(scales[e as usize]))?;
+            let tol = want.abs()?.max_all()?.to_scalar::<f32>()? * 1e-5;
+            let diff = (got.narrow(0, p, 1)? - want)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(diff <= tol, "pair {p}: diff {diff} > {tol}");
         }
         Ok(())
     }
@@ -1784,6 +1963,7 @@ mod tests {
             (IQuantType::Iq3Xxs, 37, 768),
             (IQuantType::Iq3S, 37, 2560),
             (IQuantType::Q2_0, 37, 640),
+            (IQuantType::Nvfp4, 37, 2304),
             (IQuantType::Iq4Nl, 21, 640),
         ] {
             let packed = random_blocks(ty, rows * cols / ty.block_size(), rows as u32 * 31);
@@ -1844,18 +2024,91 @@ mod tests {
     }
 
     /// [`IQuantExperts::forward_indexed`] on `gpu` against the CPU decoders.
+    /// Distinct per-expert scales sized to keep the f16 GEMM path in range,
+    /// as real checkpoints do: NVFP4 blocks decode to values in the hundreds
+    /// and come with small second-level scales (~1e-4 in Inkling 2); the other
+    /// test blocks decode to ~1e-2, where small scales would go subnormal.
+    fn test_scales(ty: IQuantType, experts: usize) -> Vec<f32> {
+        let unit = if ty == IQuantType::Nvfp4 { 1e-3 } else { 1.0 };
+        (0..experts)
+            .map(|e| unit * (0.5 + 0.375 * e as f32))
+            .collect()
+    }
+
     #[cfg(any(
         feature = "sycl",
         feature = "metal",
         feature = "cuda",
         feature = "rocm"
     ))]
+    /// Every type and routing pattern, without and with per-expert scales
+    /// (applied by the matvec on decode and the dequant on the GEMM path).
+    /// Expert matvec throughput at Inkling 2's shapes (NVFP4 gate/up
+    /// `[128, 2304, 2304]`, `Q8_0` down `[128, 2304, 1152]`, top-8) for one
+    /// token and a 15-token verification chunk: effective weight bandwidth
+    /// over the distinct experts read. `cargo test --features sycl --release
+    /// -- --ignored sycl_expert_matvec_bandwidth --nocapture`.
+    #[cfg(feature = "sycl")]
+    #[test]
+    #[ignore = "benchmark"]
+    fn sycl_expert_matvec_bandwidth() -> Result<()> {
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        let dev = Device::new_sycl(0)?;
+        let experts = 128usize;
+        for (ty, rows, cols) in [
+            (IQuantType::Nvfp4, 2304usize, 2304usize),
+            (IQuantType::Q8_0, 2304, 1152),
+        ] {
+            let packed = random_blocks(ty, experts * rows * cols / ty.block_size(), 7);
+            let bytes_per_expert = (rows * cols / ty.block_size() * ty.block_bytes()) as f64;
+            let w = IQuantExperts::new(ty, packed, [experts, rows, cols], &dev)?;
+            for tokens in [1usize, 15] {
+                // Top-8 of 128 with a fixed spread, like real routing.
+                let ids: Vec<u32> = (0..tokens * 8)
+                    .map(|p| ((p / 8) * 37 + (p % 8) * 13) as u32 % experts as u32)
+                    .collect();
+                let distinct = ids.iter().collect::<std::collections::HashSet<_>>().len();
+                let ids_t = Tensor::new(ids.as_slice(), &dev)?;
+                let x = Tensor::randn(0f32, 1.0, (tokens, cols), &dev)?.to_dtype(DType::F16)?;
+                for _ in 0..5 {
+                    w.forward_indexed(&x, &ids_t, 8)?;
+                }
+                dev.synchronize()?;
+                let iters = 200;
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    w.forward_indexed(&x, &ids_t, 8)?;
+                }
+                dev.synchronize()?;
+                let secs = t.elapsed().as_secs_f64() / f64::from(iters);
+                eprintln!(
+                    "{} [{rows}x{cols}] {tokens:>2} tokens ({} pairs, {distinct} experts): {:.1} us, {:.0} GB/s",
+                    ty.name(),
+                    tokens * 8,
+                    secs * 1e6,
+                    bytes_per_expert * distinct as f64 / secs / 1e9
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn experts_match_cpu_reference(gpu_dev: &Device) -> Result<()> {
         let (experts, top_k) = (5usize, 3usize);
-        for (ty, rows, cols) in expert_cases() {
+        for ((ty, rows, cols), scaled) in expert_cases()
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let packed = random_blocks(ty, experts * rows * cols / ty.block_size(), cols as u32);
-            let cpu = IQuantExperts::new(ty, packed.clone(), [experts, rows, cols], &Device::Cpu)?;
-            let gpu = IQuantExperts::new(ty, packed, [experts, rows, cols], gpu_dev)?;
+            let mut cpu =
+                IQuantExperts::new(ty, packed.clone(), [experts, rows, cols], &Device::Cpu)?;
+            let mut gpu = IQuantExperts::new(ty, packed, [experts, rows, cols], gpu_dev)?;
+            if scaled {
+                cpu = cpu.with_scales(test_scales(ty, experts))?;
+                gpu = gpu.with_scales(test_scales(ty, experts))?;
+            }
             // Decode, a small batch, and one past the dequant + GEMM
             // threshold (2100 pairs), for both x_div patterns.
             for tokens in [1usize, 9, 700] {
@@ -1882,7 +2135,7 @@ mod tests {
                     let tol = if tokens * top_k >= 2048 { 5e-3 } else { 1e-4 };
                     assert!(
                         diff / scale < tol,
-                        "{} tokens={tokens} x_div={x_div}: rel diff {}",
+                        "{} scaled={scaled} tokens={tokens} x_div={x_div}: rel diff {}",
                         ty.name(),
                         diff / scale
                     );

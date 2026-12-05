@@ -155,6 +155,32 @@ MODELS = {
         "quant_template": "gemma-4-E2B-it-{quant}.gguf",
         "description": "Gemma 4 E2B (2B effective, MatFormer) instruct, GGUF quant (Gemma license)",
     },
+    "inkling-2-mini-gguf": {
+        "repo_id": "unsloth/Inkling-2-Mini-GGUF",
+        "dirname": "Inkling-2-Mini-GGUF",
+        "kind": "llm",
+        # The text model only; the vision projector (mmproj-*.gguf) is not
+        # used yet. The DSpark drafter is a separate download
+        # (inkling-2-mini-dspark).
+        "files": {
+            "Inkling-2-Mini-UD-Q4_K_M.gguf": "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        },
+        "usage_hint": "crane-serve --model-path {target}/Inkling-2-Mini-UD-Q4_K_M.gguf",
+        "description": "Inkling 2 Mini (inkling2_loop: looped MoE, NVFP4 experts), 16.6 GB; fits a 32 GB GPU (Apache-2.0)",
+    },
+    "inkling-2-mini-dspark": {
+        "repo_id": "thinkingmachines/Inkling-2-Mini",
+        "dirname": "Inkling-2-Mini",
+        "kind": "llm",
+        # Only the DSpark drafter (mtp.safetensors) and the config.json that
+        # describes it, from the original checkpoint; it is not in the GGUF.
+        "files": {
+            "config.json": "config.json",
+            "mtp.safetensors": "mtp.safetensors",
+        },
+        "usage_hint": "crane-serve --model-path <Inkling-2-Mini-UD-Q4_K_M.gguf> --dspark {target}",
+        "description": "Inkling 2 Mini DSpark drafter for opt-in speculative decoding (--dspark), 0.6 GB (Apache-2.0)",
+    },
     "gemma-4-e4b-it-gguf": {
         "repo_id": "unsloth/gemma-4-E4B-it-GGUF",
         "dirname": "gemma-4-E4B-it-GGUF",

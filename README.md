@@ -33,6 +33,7 @@ A high-performance inference framework leveraging Rust's Candle for maximum spee
 - [x] **[Bonsai 2 Ternary 27B](https://modelscope.cn/models/prism-ml/Ternary-Bonsai-2-27B-gguf)** (native Prism PTQ1_0 + PQ2_0 GGUF, automatic detection, CPU/CUDA, `chat_cli` + `crane-serve`)
 - [x] **Qwen3.8-Flash-Next** (`qwen4_exp`: 177B MoE with hyper-connections, n-gram PLE and QSA sparse attention; [GSQ-RCO Coder GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) on a single 32 GB Intel Arc Pro B70 via SYCL)
 - [x] Qwen 3.6 / Qwen 3.8 (27B dense, text + vision, thinking control) — same architecture as Qwen 3.5, scaled up
+- [x] **Inkling-2-Mini** (`inkling2_loop`: looped MoE with block attention residuals and a relative-position-bias attention; [unsloth GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), ~31 tok/s decode on an Arc Pro B70 via SYCL; reasoning + tool calling in `crane-serve`; opt-in DSpark speculative decoding)
 - [x] Qwen 3.5 (0.8B; hybrid Gated Delta Net + softmax attention, CPU/CUDA/Metal) + Ornith-1.0-9B (agentic, tool calling)
 - [x] Hunyuan Dense
 - [x] Gemma 4 (text and vision; no audio)
@@ -848,6 +849,40 @@ Tests: `cargo test -p crane-core --no-default-features --features sycl --test to
 (kernel vs host sort, ties included), `--lib sycl_markov_chain` (Markov kernel
 vs op chain vs CPU), plus `minicpm_v47_dspark` and `minicpm_v47_hf_parity` as
 above (they pick SYCL when available).
+
+### Inkling-2-Mini (`inkling2_loop`)
+
+A 24-layer MoE (128 experts, 8 active, NVFP4) whose layers 6-17 run three
+times per token, with block attention residuals instead of a plain residual
+stream, a learned relative-position bias instead of RoPE, attention sinks and
+short convolutions. Crane runs the
+[unsloth GGUFs](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (checked
+against the vLLM XPU plugin's logprobs; top-1 agreement 96-100%).
+
+```bash
+./target/release/crane-serve -m /path/to/Inkling-2-Mini-UD-Q4_K_M.gguf
+```
+
+Thinking comes back as `reasoning_content`; `reasoning_effort` takes the
+template's values (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+or a number in 0-0.99). Tool calls come back as OpenAI `tool_calls`.
+
+Speculative decoding with the checkpoint's own DSpark drafter is **off by
+default**. Enable it with `--dspark` pointing at the HF checkpoint directory
+(`thinkingmachines/Inkling-2-Mini`: the drafter is `mtp.safetensors` plus
+`config.json`, not part of the GGUF):
+
+```bash
+./target/release/crane-serve -m /path/to/Inkling-2-Mini-UD-Q4_K_M.gguf \
+  --dspark /path/to/Inkling-2-Mini
+```
+
+It applies only to plain greedy requests (`temperature: 0`, no penalties, so
+send `repetition_penalty: 1.0`; no tool grammar), whose output stays the
+target's own greedy choice. An adaptive policy drops back to plain decoding
+while speculation loses (`CRANE_DSPARK_ADAPTIVE=0` forces it). On an Arc Pro
+B70: ~31 tok/s plain decode; with `--dspark`, code-like text ~10-15% faster,
+prose unchanged. Text only; the vision tower is not loaded.
 
 ### MuScriptor (Automatic Music Transcription)
 
