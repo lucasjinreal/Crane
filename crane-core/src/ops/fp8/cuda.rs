@@ -19,6 +19,7 @@ use half::bf16;
 use super::linear::swizzled_scales_len;
 use crate::quantized::fp8::MXFP8_BLOCK_SIZE;
 
+#[allow(dead_code)]
 mod ptx {
     include!(concat!(env!("OUT_DIR"), "/crane_kernels_ptx.rs"));
 }
@@ -27,9 +28,47 @@ const MODULE_NAME: &str = "crane_mxfp8";
 const WARPS_PER_BLOCK: usize = 4;
 const THREADS_PER_BLOCK: u32 = 128;
 /// Maximum `K` width for the single-launch shared-memory `M = 1` decode kernel
-/// (`32768 + 1024 = 33792` bytes, safely under the 48 KiB default dynamic smem
-/// limit on all CUDA architectures without `cuFuncSetAttribute`).
-const MAX_DECODE_SMEM_K: usize = 32_768;
+/// (`32 + 16384*2 + 512 = 33312` bytes, safely under the 48 KiB default dynamic
+/// smem limit on all CUDA architectures without `cuFuncSetAttribute`).
+const MAX_DECODE_SMEM_K: usize = 16_384;
+const DECODE_SMEM_HEADER_BYTES: usize = 32;
+
+#[derive(Copy, Clone)]
+struct DecodeGeometry {
+    rows_per_block: usize,
+    threads_per_block: u32,
+    kernel_bf16_bf16: &'static str,
+    kernel_bf16_f32: &'static str,
+    kernel_f32_f32: &'static str,
+}
+
+const fn select_decode_geometry(output_rows: usize) -> DecodeGeometry {
+    if output_rows <= 512 {
+        DecodeGeometry {
+            rows_per_block: 1,
+            threads_per_block: 128,
+            kernel_bf16_bf16: "mxfp8_decode_m1_w4r1_bf16_bf16",
+            kernel_bf16_f32: "mxfp8_decode_m1_w4r1_bf16_f32",
+            kernel_f32_f32: "mxfp8_decode_m1_w4r1_f32_f32",
+        }
+    } else if output_rows <= 3072 {
+        DecodeGeometry {
+            rows_per_block: 4,
+            threads_per_block: 256,
+            kernel_bf16_bf16: "mxfp8_decode_m1_w2r4_bf16_bf16",
+            kernel_bf16_f32: "mxfp8_decode_m1_w2r4_bf16_f32",
+            kernel_f32_f32: "mxfp8_decode_m1_w2r4_f32_f32",
+        }
+    } else {
+        DecodeGeometry {
+            rows_per_block: 8,
+            threads_per_block: 256,
+            kernel_bf16_bf16: "mxfp8_decode_m1_w1r8_bf16_bf16",
+            kernel_bf16_f32: "mxfp8_decode_m1_w1r8_bf16_f32",
+            kernel_f32_f32: "mxfp8_decode_m1_w1r8_f32_f32",
+        }
+    }
+}
 
 struct ActivationScratch {
     data: CudaSlice<u8>,
@@ -70,6 +109,7 @@ fn wrap_output<T: CudaDType>(buf: CudaSlice<T>, dev: CudaDevice, out_dims: Vec<u
 fn launch_decode_m1_typed<InT, OutT>(
     dev: &CudaDevice,
     kernel_name: &str,
+    geom: DecodeGeometry,
     input: &Tensor,
     weight_data: &Tensor,
     weight_scales: &Tensor,
@@ -106,7 +146,10 @@ where
     let func = dev.get_or_load_custom_func(kernel_name, MODULE_NAME, ptx::MXFP8)?;
     let n_i = to_i32(output_rows, "n")?;
     let k_i = to_i32(cols, "k")?;
-    let smem_bytes = to_u32(cols + cols / MXFP8_BLOCK_SIZE, "decode_smem")?;
+    let smem_bytes = to_u32(
+        DECODE_SMEM_HEADER_BYTES + cols * 2 + cols / MXFP8_BLOCK_SIZE,
+        "decode_smem",
+    )?;
 
     let mut builder = func.builder();
     builder.arg(&x_view);
@@ -124,11 +167,11 @@ where
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim: (
-                to_u32(output_rows.div_ceil(WARPS_PER_BLOCK), "decode_grid_x")?,
+                to_u32(output_rows.div_ceil(geom.rows_per_block), "decode_grid_x")?,
                 1,
                 1,
             ),
-            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            block_dim: (geom.threads_per_block, 1, 1),
             shared_mem_bytes: smem_bytes,
         })
     }
@@ -398,23 +441,23 @@ mod cublaslt_mxfp8 {
         k: usize,
         out_is_bf16: bool,
         has_bias: bool,
-        w_scale_raw: *const c_void,
-        x_scale_raw: *const c_void,
+        weight_scale_raw: *const c_void,
+        act_scale_raw: *const c_void,
         bias_raw: *const c_void,
     ) -> Result<Option<Plan>> {
         use sys::cublasLtMatmulDescAttributes_t as A;
         use sys::cublasLtMatmulMatrixScale_t as S;
         use sys::cublasLtMatmulPreferenceAttributes_t as P;
 
-        let m_u64 = u64::try_from(m)
+        let batch_rows = u64::try_from(m)
             .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt m ({m}) overflows u64")))?;
-        let n_u64 = u64::try_from(n)
+        let out_cols = u64::try_from(n)
             .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt n ({n}) overflows u64")))?;
-        let k_u64 = u64::try_from(k)
+        let inner_k = u64::try_from(k)
             .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt k ({k}) overflows u64")))?;
-        let n_i64 = i64::try_from(n)
+        let ld_out = i64::try_from(n)
             .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt n ({n}) overflows i64")))?;
-        let k_i64 = i64::try_from(k)
+        let ld_inner = i64::try_from(k)
             .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt k ({k}) overflows i64")))?;
 
         let out_ty = if out_is_bf16 {
@@ -431,15 +474,25 @@ mod cublaslt_mxfp8 {
             lt::destroy_matmul_desc,
         )?;
         let a_layout = own(
-            lt::create_matrix_layout(sys::cudaDataType_t::CUDA_R_8F_E4M3, k_u64, n_u64, k_i64),
+            lt::create_matrix_layout(
+                sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                inner_k,
+                out_cols,
+                ld_inner,
+            ),
             lt::destroy_matrix_layout,
         )?;
         let b_layout = own(
-            lt::create_matrix_layout(sys::cudaDataType_t::CUDA_R_8F_E4M3, k_u64, m_u64, k_i64),
+            lt::create_matrix_layout(
+                sys::cudaDataType_t::CUDA_R_8F_E4M3,
+                inner_k,
+                batch_rows,
+                ld_inner,
+            ),
             lt::destroy_matrix_layout,
         )?;
         let d_layout = own(
-            lt::create_matrix_layout(out_ty, n_u64, m_u64, n_i64),
+            lt::create_matrix_layout(out_ty, out_cols, batch_rows, ld_out),
             lt::destroy_matrix_layout,
         )?;
         let pref = own(lt::create_matmul_pref(), lt::destroy_matmul_pref)?;
@@ -453,12 +506,12 @@ mod cublaslt_mxfp8 {
             set_attr(
                 desc.0,
                 A::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                &w_scale_raw,
+                &weight_scale_raw,
             )?;
             set_attr(
                 desc.0,
                 A::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                &x_scale_raw,
+                &act_scale_raw,
             )?;
             if has_bias {
                 set_attr(
@@ -525,24 +578,32 @@ mod cublaslt_mxfp8 {
             return Ok(false);
         }
 
-        let (w_ptr, _wg) = w_data.device_ptr(stream);
-        let (ws_ptr, _wsg) = w_scales.device_ptr(stream);
-        let (x_ptr, _xg) = x_data.device_ptr(stream);
-        let (xs_ptr, _xsg) = x_scales.device_ptr(stream);
-        let (out_ptr, _og) = out.device_ptr_mut(stream);
+        let (weight_dev_ptr, _weight_guard) = w_data.device_ptr(stream);
+        let (weight_scale_dev_ptr, _weight_scale_guard) = w_scales.device_ptr(stream);
+        let (act_dev_ptr, _act_guard) = x_data.device_ptr(stream);
+        let (act_scale_dev_ptr, _act_scale_guard) = x_scales.device_ptr(stream);
+        let (out_dev_ptr, _out_guard) = out.device_ptr_mut(stream);
         let bias_locked = bias.map(|b| b.device_ptr(stream));
-        let bias_ptr = bias_locked.as_ref().map_or(0u64, |(p, _)| *p);
+        let bias_dev_ptr = bias_locked.as_ref().map_or(0u64, |(p, _)| *p);
 
         // cuBLASLt FP8 / VEC32_UE8M0 requires 16-byte pointer alignment.
-        if (w_ptr | ws_ptr | x_ptr | xs_ptr | out_ptr | bias_ptr) & 15 != 0 {
+        if (weight_dev_ptr
+            | weight_scale_dev_ptr
+            | act_dev_ptr
+            | act_scale_dev_ptr
+            | out_dev_ptr
+            | bias_dev_ptr)
+            & 15
+            != 0
+        {
             return Ok(false);
         }
 
         let has_bias = bias.is_some();
         let plan_key: PlanKey = (m, n, k, out_is_bf16, has_bias);
-        let w_scale_raw = ws_ptr as *const c_void;
-        let x_scale_raw = xs_ptr as *const c_void;
-        let bias_raw = bias_ptr as *const c_void;
+        let weight_scale_raw = weight_scale_dev_ptr as *const c_void;
+        let act_scale_raw = act_scale_dev_ptr as *const c_void;
+        let bias_raw = bias_dev_ptr as *const c_void;
 
         LT_CONTEXTS.with(|contexts| -> Result<bool> {
             let mut contexts = contexts.borrow_mut();
@@ -568,8 +629,8 @@ mod cublaslt_mxfp8 {
                     k,
                     out_is_bf16,
                     has_bias,
-                    w_scale_raw,
-                    x_scale_raw,
+                    weight_scale_raw,
+                    act_scale_raw,
                     bias_raw,
                 )?;
                 entry.insert(plan);
@@ -586,12 +647,12 @@ mod cublaslt_mxfp8 {
                 set_attr(
                     plan.desc.0,
                     A::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                    &w_scale_raw,
+                    &weight_scale_raw,
                 )?;
                 set_attr(
                     plan.desc.0,
                     A::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                    &x_scale_raw,
+                    &act_scale_raw,
                 )?;
                 if has_bias {
                     set_attr(plan.desc.0, A::CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_raw)?;
@@ -601,15 +662,15 @@ mod cublaslt_mxfp8 {
                     plan.desc.0,
                     std::ptr::from_ref(&alpha).cast(),
                     std::ptr::from_ref(&beta).cast(),
-                    w_ptr as *const c_void,
+                    weight_dev_ptr as *const c_void,
                     plan.a_layout.0,
-                    x_ptr as *const c_void,
+                    act_dev_ptr as *const c_void,
                     plan.b_layout.0,
-                    out_ptr as *const c_void,
+                    out_dev_ptr as *const c_void,
                     plan.d_layout.0,
-                    out_ptr as *mut c_void,
+                    out_dev_ptr as *mut c_void,
                     plan.d_layout.0,
-                    &plan.algo,
+                    std::ptr::from_ref(&plan.algo),
                     scratch_ptr as *mut c_void,
                     WORKSPACE_BYTES,
                     stream.cu_stream().cast(),
@@ -750,10 +811,12 @@ fn try_launch_decode_m1(
     out_dtype: DType,
     out_dims: &[usize],
 ) -> Result<Option<Tensor>> {
+    let geom = select_decode_geometry(output_rows);
     match (input.dtype(), out_dtype) {
         (DType::BF16, DType::BF16) => Ok(Some(launch_decode_m1_typed::<bf16, bf16>(
             dev,
-            "mxfp8_decode_m1_bf16_bf16",
+            geom.kernel_bf16_bf16,
+            geom,
             input,
             weight_data,
             weight_scales,
@@ -764,7 +827,8 @@ fn try_launch_decode_m1(
         )?)),
         (DType::BF16, DType::F32) => Ok(Some(launch_decode_m1_typed::<bf16, f32>(
             dev,
-            "mxfp8_decode_m1_bf16_f32",
+            geom.kernel_bf16_f32,
+            geom,
             input,
             weight_data,
             weight_scales,
@@ -775,7 +839,8 @@ fn try_launch_decode_m1(
         )?)),
         (DType::F32, DType::F32) => Ok(Some(launch_decode_m1_typed::<f32, f32>(
             dev,
-            "mxfp8_decode_m1_f32_f32",
+            geom.kernel_f32_f32,
+            geom,
             input,
             weight_data,
             weight_scales,

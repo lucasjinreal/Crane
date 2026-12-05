@@ -275,32 +275,32 @@ fn mxfp8_scale_matches_f64_ceil_reference_across_all_binades() {
 
 #[cfg(feature = "cuda")]
 fn assert_cuda_shape_matches_cpu(
-    linear_cpu: &Mxfp8Linear,
-    linear_gpu: &Mxfp8Linear,
-    linear_bf16_bias_cpu: &Mxfp8Linear,
-    linear_bf16_bias_gpu: &Mxfp8Linear,
-    x_cpu: &Tensor,
+    ref_linear: &Mxfp8Linear,
+    cuda_linear: &Mxfp8Linear,
+    ref_bf16_linear: &Mxfp8Linear,
+    cuda_bf16_linear: &Mxfp8Linear,
+    host_x: &Tensor,
     cpu: &Device,
     cuda: &Device,
 ) -> crane_core::Result<()> {
-    let shape = x_cpu.dims();
-    let (out_features, in_features) = (linear_cpu.out_features(), linear_cpu.in_features());
-    let x_gpu = x_cpu.to_device(cuda)?;
+    let shape = host_x.dims();
+    let (out_features, in_features) = (ref_linear.out_features(), ref_linear.in_features());
+    let device_x = host_x.to_device(cuda)?;
 
     // 1. F32 input -> F32 output must match CPU reference within 1e-4.
-    let y_cpu = linear_cpu
-        .forward_f32(x_cpu)?
+    let host_y = ref_linear
+        .forward_f32(host_x)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let y_gpu = linear_gpu
-        .forward_f32(&x_gpu)?
+    let device_y = cuda_linear
+        .forward_f32(&device_x)?
         .to_device(cpu)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    assert_eq!(y_cpu.len(), y_gpu.len());
-    let max_diff = y_cpu
+    assert_eq!(host_y.len(), device_y.len());
+    let max_diff = host_y
         .iter()
-        .zip(&y_gpu)
+        .zip(&device_y)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(
@@ -309,20 +309,20 @@ fn assert_cuda_shape_matches_cpu(
     );
 
     // 2. BF16 input -> F32 output must match CPU BF16-input reference within 1e-4.
-    let x_bf16_cpu = x_cpu.to_dtype(DType::BF16)?;
-    let x_bf16_gpu = x_bf16_cpu.to_device(cuda)?;
-    let y_bf16_f32_cpu = linear_cpu
-        .forward_f32(&x_bf16_cpu)?
+    let host_x_bf16 = host_x.to_dtype(DType::BF16)?;
+    let device_x_bf16 = host_x_bf16.to_device(cuda)?;
+    let host_y_bf16_f32 = ref_linear
+        .forward_f32(&host_x_bf16)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let y_bf16_f32_gpu = linear_gpu
-        .forward_f32(&x_bf16_gpu)?
+    let device_y_bf16_f32 = cuda_linear
+        .forward_f32(&device_x_bf16)?
         .to_device(cpu)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let bf16_in_diff = y_bf16_f32_cpu
+    let bf16_in_diff = host_y_bf16_f32
         .iter()
-        .zip(&y_bf16_f32_gpu)
+        .zip(&device_y_bf16_f32)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(
@@ -331,25 +331,25 @@ fn assert_cuda_shape_matches_cpu(
     );
 
     // 3. BF16 input + BF16 bias -> native BF16 output (fused epilogue / decode).
-    let y_bf16_cpu = linear_bf16_bias_cpu
-        .forward(&x_bf16_cpu)?
+    let host_y_bf16 = ref_bf16_linear
+        .forward(&host_x_bf16)?
         .to_dtype(DType::F32)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let y_bf16_gpu_tensor = linear_bf16_bias_gpu.forward(&x_bf16_gpu)?;
-    assert_eq!(y_bf16_gpu_tensor.dtype(), DType::BF16);
-    assert!(y_bf16_gpu_tensor.device().is_cuda());
-    let y_bf16_gpu = y_bf16_gpu_tensor
+    let cuda_bf16_tensor = cuda_bf16_linear.forward(&device_x_bf16)?;
+    assert_eq!(cuda_bf16_tensor.dtype(), DType::BF16);
+    assert!(cuda_bf16_tensor.device().is_cuda());
+    let device_y_bf16 = cuda_bf16_tensor
         .to_dtype(DType::F32)?
         .to_device(cpu)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let err_sq: f64 = y_bf16_cpu
+    let err_sq: f64 = host_y_bf16
         .iter()
-        .zip(&y_bf16_gpu)
+        .zip(&device_y_bf16)
         .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
         .sum();
-    let ref_sq: f64 = y_bf16_cpu.iter().map(|&a| f64::from(a).powi(2)).sum();
+    let ref_sq: f64 = host_y_bf16.iter().map(|&a| f64::from(a).powi(2)).sum();
     let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
     assert!(
         rel_l2 < 1e-2,
@@ -378,38 +378,42 @@ fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
         sum
     };
 
-    // Cover both non-128-multiple (192x160) and tile-aligned (256x512) weights
-    // so multi-tile 128x4 swizzle, padding, and K%512 tails are all verified on
-    // decode (M=1) and cuBLASLt Tensor Core prefill (M>1).
-    for (out_features, in_features) in [(192usize, 160usize), (256, 512)] {
+    // Cover all three M=1 decode geometries (w4r1: N<=512, w2r4: 512<N<=3072,
+    // w1r8: N>3072), non-128-multiple dimensions, multi-tile 128x4 swizzle,
+    // K%512 tails, and cuBLASLt Tensor Core prefill.
+    for (out_features, in_features) in [(192usize, 160usize), (640, 640), (3200, 160)] {
         let w_vals: Vec<f32> = (0..out_features * in_features)
             .map(|_| next_val() * 0.5)
             .collect();
         let b_vals: Vec<f32> = (0..out_features).map(|_| next_val() * 0.1).collect();
 
-        let w_cpu = Tensor::from_vec(w_vals, (out_features, in_features), &cpu)?;
-        let b_cpu = Tensor::from_vec(b_vals, out_features, &cpu)?;
+        let weights_host = Tensor::from_vec(w_vals, (out_features, in_features), &cpu)?;
+        let bias_host = Tensor::from_vec(b_vals, out_features, &cpu)?;
 
-        let linear_cpu = Mxfp8Linear::from_weight(&w_cpu, Some(b_cpu.clone()))?;
-        let linear_gpu = linear_cpu.to_device(&cuda)?;
-        assert!(linear_gpu.weight().is_none());
-        assert!(linear_gpu.cuda_tensors().is_some());
+        let ref_linear = Mxfp8Linear::from_weight(&weights_host, Some(bias_host.clone()))?;
+        let cuda_linear = ref_linear.to_device(&cuda)?;
+        assert!(cuda_linear.weight().is_none());
+        assert!(cuda_linear.cuda_tensors().is_some());
 
         // Round-trip Cuda -> Cpu preserves quantized weights and scales bit-for-bit.
-        let roundtrip_cpu = linear_gpu.to_device(&cpu)?;
-        assert_eq!(roundtrip_cpu.weight(), linear_cpu.weight());
+        let roundtrip_host = cuda_linear.to_device(&cpu)?;
+        assert_eq!(roundtrip_host.weight(), ref_linear.weight());
 
         // GPU-native from_weight must match CPU from_weight bit-for-bit (F32 & BF16).
-        let gpu_direct = Mxfp8Linear::from_weight(&w_cpu.to_device(&cuda)?, None)?;
-        assert_eq!(gpu_direct.to_device(&cpu)?.weight(), linear_cpu.weight());
-        let w_bf16_cpu = w_cpu.to_dtype(DType::BF16)?;
-        let cpu_bf16 = Mxfp8Linear::from_weight(&w_bf16_cpu, None)?;
-        let gpu_bf16 = Mxfp8Linear::from_weight(&w_bf16_cpu.to_device(&cuda)?, None)?;
-        assert_eq!(gpu_bf16.to_device(&cpu)?.weight(), cpu_bf16.weight());
+        let gpu_direct = Mxfp8Linear::from_weight(&weights_host.to_device(&cuda)?, None)?;
+        assert_eq!(gpu_direct.to_device(&cpu)?.weight(), ref_linear.weight());
+        let weights_bf16_host = weights_host.to_dtype(DType::BF16)?;
+        let ref_bf16_weights = Mxfp8Linear::from_weight(&weights_bf16_host, None)?;
+        let cuda_bf16_weights =
+            Mxfp8Linear::from_weight(&weights_bf16_host.to_device(&cuda)?, None)?;
+        assert_eq!(
+            cuda_bf16_weights.to_device(&cpu)?.weight(),
+            ref_bf16_weights.weight()
+        );
 
-        let linear_bf16_bias_cpu =
-            Mxfp8Linear::from_weight(&w_cpu, Some(b_cpu.to_dtype(DType::BF16)?))?;
-        let linear_bf16_bias_gpu = linear_bf16_bias_cpu.to_device(&cuda)?;
+        let ref_bf16_linear =
+            Mxfp8Linear::from_weight(&weights_host, Some(bias_host.to_dtype(DType::BF16)?))?;
+        let cuda_bf16_linear = ref_bf16_linear.to_device(&cuda)?;
 
         let shapes: [&[usize]; 3] = [
             &[1, 1, in_features],  // single-launch fused M=1 decode
@@ -420,13 +424,13 @@ fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
         for shape in shapes {
             let count: usize = shape.iter().product();
             let x_vals: Vec<f32> = (0..count).map(|_| next_val()).collect();
-            let x_cpu = Tensor::from_vec(x_vals, shape, &cpu)?;
+            let host_x = Tensor::from_vec(x_vals, shape, &cpu)?;
             assert_cuda_shape_matches_cpu(
-                &linear_cpu,
-                &linear_gpu,
-                &linear_bf16_bias_cpu,
-                &linear_bf16_bias_gpu,
-                &x_cpu,
+                &ref_linear,
+                &cuda_linear,
+                &ref_bf16_linear,
+                &cuda_bf16_linear,
+                &host_x,
                 &cpu,
                 &cuda,
             )?;

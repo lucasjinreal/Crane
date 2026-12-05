@@ -4,14 +4,15 @@
 // expAdj) CUDA kernels:
 //
 // - `mxfp8_quantize_swizzled_{f32,bf16}`: one warp (32 lanes) per 32-element
-//   MXFP8 block. Quantizes F32 or BF16 activations into E4M3 and writes E8M0
-//   scales directly into the Blackwell 128x4 swizzled layout consumed by
+//   MXFP8 block. Quantizes F32 or BF16 activations/weights into E4M3 and writes
+//   E8M0 scales directly into the Blackwell 128x4 swizzled layout consumed by
 //   cuBLASLt `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`.
-// - `mxfp8_decode_m1_{bf16_bf16,bf16_f32,f32_f32}`: single-launch fused decode
-//   kernel for `M = 1`. Cooperatively quantizes `X[K]` into shared memory,
-//   then computes `Y = X_q @ W_q^T (+ bias)` using 16-byte `uint4` loads,
-//   2-wide FP8->FP16->FP32 conversions, and pure FP32 E8M0 exponent scaling
-//   (no FP64 instructions).
+// - `mxfp8_decode_m1_{w1r8,w2r4,w4r1}_{bf16_bf16,bf16_f32,f32_f32}`: single-
+//   launch fused decode kernels for `M = 1`. Cooperatively quantizes `X[K]`
+//   into FP16-unpacked shared memory (exact for every E4M3 value), then computes
+//   `Y = X_q @ W_q^T (+ bias)` using 16-byte `uint4` weight loads, 4-lane
+//   `uint32_t` scale gathers broadcast via `__shfl_sync`, and pure FP32 E8M0
+//   exponent scaling (zero FP64 instructions).
 // - `mxfp8_matmul_t_swizzled_{bf16,f32}`: portable `uint4`-vectorized fallback
 //   reading the same 128x4 swizzled scales for non-Blackwell GPUs or shapes
 //   where cuBLASLt MXFP8 is unavailable.
@@ -54,12 +55,13 @@ __device__ __forceinline__ uint8_t f32_to_e4m3(float val) {
 // Exact across the full 0..=255 x 0..=255 E8M0 domain (including NaN = 0xFF and
 // extreme exponent sums via `ldexpf`).
 __device__ __forceinline__ float scale_pair_f32(float partial, uint8_t sa, uint8_t sw) {
+    const int biased = static_cast<int>(sa) + static_cast<int>(sw) - F32_BIAS;
+    if (__builtin_expect(
+            sa != 0xFFu && sw != 0xFFu && static_cast<unsigned>(biased - 1) < 254u, 1)) {
+        return partial * __uint_as_float(static_cast<uint32_t>(biased) << 23);
+    }
     if (sa == 0xFFu || sw == 0xFFu) {
         return __uint_as_float(0x7FC00000u);  // quiet NaN
-    }
-    const int biased = static_cast<int>(sa) + static_cast<int>(sw) - F32_BIAS;
-    if (static_cast<unsigned>(biased - 1) < 254u) {
-        return partial * __uint_as_float(static_cast<uint32_t>(biased) << 23);
     }
     return ldexpf(partial, biased - F32_BIAS);
 }
@@ -106,6 +108,28 @@ __device__ __forceinline__ float dot4_e4m3_u32(uint32_t a4, uint32_t w4) {
 __device__ __forceinline__ float dot16_e4m3(uint4 a, uint4 w) {
     return (dot4_e4m3_u32(a.x, w.x) + dot4_e4m3_u32(a.y, w.y)) +
            (dot4_e4m3_u32(a.z, w.z) + dot4_e4m3_u32(a.w, w.w));
+}
+
+// Dot product of 4 pre-unpacked FP16 activations (`ah0_bits`, `ah1_bits`, each
+// holding 2 packed `__half` values) against 4 packed E4M3 weights (`w4`).
+__device__ __forceinline__ float dot4_half2_e4m3(
+    uint32_t ah0_bits, uint32_t ah1_bits, uint32_t w4) {
+    const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&ah0_bits));
+    const __half2_raw wh0 =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 & 0xFFFFu), __NV_E4M3);
+    const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wh0));
+
+    const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&ah1_bits));
+    const __half2_raw wh1 =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 >> 16), __NV_E4M3);
+    const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wh1));
+
+    return fmaf(af0.x, wf0.x, fmaf(af0.y, wf0.y, fmaf(af1.x, wf1.x, af1.y * wf1.y)));
+}
+
+__device__ __forceinline__ float dot16_half_e4m3(uint4 a_lo, uint4 a_hi, uint4 w) {
+    return (dot4_half2_e4m3(a_lo.x, a_lo.y, w.x) + dot4_half2_e4m3(a_lo.z, a_lo.w, w.y)) +
+           (dot4_half2_e4m3(a_hi.x, a_hi.y, w.z) + dot4_half2_e4m3(a_hi.z, a_hi.w, w.w));
 }
 
 template <typename T>
@@ -212,7 +236,7 @@ extern "C" __global__ void mxfp8_quantize_swizzled_bf16(
     mxfp8_quantize_swizzled_impl(src, dst_data, dst_scales_swizzled, m, k_blocks);
 }
 
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, int WARPS_PER_ROW, int ROWS_PER_BLOCK>
 __device__ __forceinline__ void mxfp8_decode_m1_impl(
     const InT* __restrict__ src_x,
     const uint8_t* __restrict__ rhs_data,
@@ -221,114 +245,170 @@ __device__ __forceinline__ void mxfp8_decode_m1_impl(
     OutT* __restrict__ output,
     int n,
     int k) {
+    constexpr int TOTAL_WARPS = WARPS_PER_ROW * ROWS_PER_BLOCK;
+    constexpr unsigned mask = 0xffffffffu;
+
+    // Shared memory layout (16-byte aligned base):
+    //   [0..32)             : float sh_partial[8] (cross-warp reduction)
+    //   [32..32 + 2*K)      : __half_raw sh_x_half[K] (exact FP16-unpacked E4M3)
+    //   [32 + 2*K..+ K/32)  : uint8_t sh_x_scales[K/32]
     extern __shared__ uint8_t smem[];
-    uint8_t* sh_x_data = smem;
-    uint8_t* sh_x_scales = smem + k;
+    float* sh_partial = reinterpret_cast<float*>(smem);
+    __half_raw* sh_x_half = reinterpret_cast<__half_raw*>(smem + 32);
+    uint8_t* sh_x_scales = smem + 32 + static_cast<size_t>(k) * 2u;
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int k_blocks = k >> 5;
     const int k_blocks_pad = (k_blocks + 3) & ~3;
 
-    // Phase 1: Cooperatively quantize X[0..K] into shared memory across 4 warps.
-    for (int kb = warp; kb < k_blocks; kb += 4) {
+    // Phase 1: Cooperatively quantize X[0..K] and unpack E4M3 -> FP16 once.
+    for (int kb = warp; kb < k_blocks; kb += TOTAL_WARPS) {
         const size_t elem_idx = static_cast<size_t>(kb) * MXFP8_BLOCK_SIZE + lane;
         const float val = load_f32(src_x, elem_idx);
         uint8_t scale_bits = 0;
-        sh_x_data[elem_idx] = quantize_warp_val(val, &scale_bits);
+        const uint8_t q = quantize_warp_val(val, &scale_bits);
+        sh_x_half[elem_idx] = __nv_cvt_fp8_to_halfraw(q, __NV_E4M3);
         if (lane == 0) {
             sh_x_scales[kb] = scale_bits;
         }
     }
     __syncthreads();
 
-    // Phase 2: One warp per output row using 16-byte uint4 loads (512 elems/iter).
-    const int out_col = blockIdx.x * 4 + warp;
-    if (out_col >= n) return;
-
-    const uint8_t* w_row = rhs_data + static_cast<size_t>(out_col) * k;
-    const int tile_r = out_col >> 7;
-    const int in_r = out_col & 127;
-    const size_t w_scale_row_base =
-        static_cast<size_t>(tile_r) * static_cast<size_t>(k_blocks_pad >> 2) * 512u +
-        static_cast<size_t>((in_r & 31) * 16 + (in_r >> 5) * 4);
-
-    const int lane_half_block = lane >> 1;
-    const int lane_tile_c = lane_half_block >> 2;
-    const int lane_in_c = lane_half_block & 3;
+    // Phase 2: WARPS_PER_ROW warps cooperate along K for each output row.
+    const int row_in_block = warp / WARPS_PER_ROW;
+    const int warp_sub = warp - row_in_block * WARPS_PER_ROW;
+    const int out_col = blockIdx.x * ROWS_PER_BLOCK + row_in_block;
 
     float acc = 0.0f;
-    int k_base = 0;
-    for (; k_base + 512 <= k; k_base += 512) {
-        const size_t elem_off = static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
-        const uint4 a_vec = *reinterpret_cast<const uint4*>(sh_x_data + elem_off);
-        const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
-        const float partial = dot16_e4m3(a_vec, w_vec);
+    if (out_col < n) {
+        const uint8_t* w_row = rhs_data + static_cast<size_t>(out_col) * k;
+        const int tile_r = out_col >> 7;
+        const int in_r = out_col & 127;
+        const size_t w_scale_row_base =
+            static_cast<size_t>(tile_r) * static_cast<size_t>(k_blocks_pad >> 2) * 512u +
+            static_cast<size_t>((in_r & 31) * 16 + (in_r >> 5) * 4);
 
-        const int kb = (k_base >> 5) + lane_half_block;
-        const uint8_t sa = sh_x_scales[kb];
-        const size_t sw_idx =
-            w_scale_row_base + static_cast<size_t>((k_base >> 7) + lane_tile_c) * 512u + lane_in_c;
-        const uint8_t sw = rhs_scales_swizzled[sw_idx];
-        acc += scale_pair_f32(partial, sa, sw);
-    }
+        const int lane_half_block = lane >> 1;
+        const int lane_tile_c = lane_half_block >> 2;
+        const int lane_in_c = lane_half_block & 3;
+        const int lane_shift = lane_in_c * 8;
 
-    const int rem = k - k_base;
-    if (rem > 0 && lane * 16 < rem) {
-        const size_t elem_off = static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
-        const uint4 a_vec = *reinterpret_cast<const uint4*>(sh_x_data + elem_off);
-        const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
-        const float partial = dot16_e4m3(a_vec, w_vec);
+        for (int k_base = warp_sub * 512; k_base < k; k_base += WARPS_PER_ROW * 512) {
+            const int rem = k - k_base;
+            if (rem >= 512) {
+                const size_t elem_off =
+                    static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
+                const uint4* a_ptr = reinterpret_cast<const uint4*>(sh_x_half + elem_off);
+                const uint4 a_lo = a_ptr[0];
+                const uint4 a_hi = a_ptr[1];
+                const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
 
-        const int kb = (k_base >> 5) + lane_half_block;
-        const uint8_t sa = sh_x_scales[kb];
-        const size_t sw_idx =
-            w_scale_row_base + static_cast<size_t>((k_base >> 7) + lane_tile_c) * 512u + lane_in_c;
-        const uint8_t sw = rhs_scales_swizzled[sw_idx];
-        acc += scale_pair_f32(partial, sa, sw);
-    }
+                const uint32_t s4 =
+                    (lane < 4)
+                        ? *reinterpret_cast<const uint32_t*>(
+                              rhs_scales_swizzled + w_scale_row_base +
+                              static_cast<size_t>((k_base >> 7) + lane) * 512u)
+                        : 0u;
+                const uint32_t tile_s4 = __shfl_sync(mask, s4, lane_tile_c);
+                const uint8_t sw = static_cast<uint8_t>((tile_s4 >> lane_shift) & 0xFFu);
+                const uint8_t sa = sh_x_scales[(k_base >> 5) + lane_half_block];
 
-    acc = warp_sum(acc);
-    if (lane == 0) {
-        if (bias != nullptr) {
-            acc += load_f32(bias, static_cast<size_t>(out_col));
+                const float partial = dot16_half_e4m3(a_lo, a_hi, w_vec);
+                acc += scale_pair_f32(partial, sa, sw);
+            } else {
+                const int rem_tiles = ((rem >> 5) + 3) >> 2;
+                const uint32_t s4 =
+                    (lane < rem_tiles)
+                        ? *reinterpret_cast<const uint32_t*>(
+                              rhs_scales_swizzled + w_scale_row_base +
+                              static_cast<size_t>((k_base >> 7) + lane) * 512u)
+                        : 0u;
+                const uint32_t tile_s4 = __shfl_sync(mask, s4, lane_tile_c);
+                if (lane * 16 < rem) {
+                    const size_t elem_off =
+                        static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
+                    const uint4* a_ptr = reinterpret_cast<const uint4*>(sh_x_half + elem_off);
+                    const uint4 a_lo = a_ptr[0];
+                    const uint4 a_hi = a_ptr[1];
+                    const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
+
+                    const uint8_t sw = static_cast<uint8_t>((tile_s4 >> lane_shift) & 0xFFu);
+                    const uint8_t sa = sh_x_scales[(k_base >> 5) + lane_half_block];
+                    const float partial = dot16_half_e4m3(a_lo, a_hi, w_vec);
+                    acc += scale_pair_f32(partial, sa, sw);
+                }
+            }
         }
-        store_f32(output, static_cast<size_t>(out_col), acc);
+        acc = warp_sum(acc);
+    }
+
+    if constexpr (WARPS_PER_ROW == 1) {
+        if (out_col < n && lane == 0) {
+            if (bias != nullptr) {
+                acc += load_f32(bias, static_cast<size_t>(out_col));
+            }
+            store_f32(output, static_cast<size_t>(out_col), acc);
+        }
+    } else {
+        if (lane == 0) {
+            sh_partial[warp] = acc;
+        }
+        __syncthreads();
+        if (out_col < n && warp_sub == 0 && lane == 0) {
+            float total = sh_partial[row_in_block * WARPS_PER_ROW];
+#pragma unroll
+            for (int s = 1; s < WARPS_PER_ROW; ++s) {
+                total += sh_partial[row_in_block * WARPS_PER_ROW + s];
+            }
+            if (bias != nullptr) {
+                total += load_f32(bias, static_cast<size_t>(out_col));
+            }
+            store_f32(output, static_cast<size_t>(out_col), total);
+        }
     }
 }
 
-extern "C" __global__ void mxfp8_decode_m1_bf16_bf16(
-    const __nv_bfloat16* __restrict__ src_x,
-    const uint8_t* __restrict__ rhs_data,
-    const uint8_t* __restrict__ rhs_scales_swizzled,
-    const __nv_bfloat16* __restrict__ bias,
-    __nv_bfloat16* __restrict__ output,
-    int n,
-    int k) {
-    mxfp8_decode_m1_impl(src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);
-}
+#define DEFINE_DECODE_M1_VARIANT(TAG, WPR, RPB)                                          \
+    extern "C" __global__ void mxfp8_decode_m1_##TAG##_bf16_bf16(                        \
+        const __nv_bfloat16* __restrict__ src_x,                                         \
+        const uint8_t* __restrict__ rhs_data,                                            \
+        const uint8_t* __restrict__ rhs_scales_swizzled,                                 \
+        const __nv_bfloat16* __restrict__ bias,                                          \
+        __nv_bfloat16* __restrict__ output,                                              \
+        int n,                                                                           \
+        int k) {                                                                         \
+        mxfp8_decode_m1_impl<__nv_bfloat16, __nv_bfloat16, WPR, RPB>(                    \
+            src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);                   \
+    }                                                                                    \
+    extern "C" __global__ void mxfp8_decode_m1_##TAG##_bf16_f32(                         \
+        const __nv_bfloat16* __restrict__ src_x,                                         \
+        const uint8_t* __restrict__ rhs_data,                                            \
+        const uint8_t* __restrict__ rhs_scales_swizzled,                                 \
+        const float* __restrict__ bias,                                                  \
+        float* __restrict__ output,                                                      \
+        int n,                                                                           \
+        int k) {                                                                         \
+        mxfp8_decode_m1_impl<__nv_bfloat16, float, WPR, RPB>(                            \
+            src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);                   \
+    }                                                                                    \
+    extern "C" __global__ void mxfp8_decode_m1_##TAG##_f32_f32(                          \
+        const float* __restrict__ src_x,                                                 \
+        const uint8_t* __restrict__ rhs_data,                                            \
+        const uint8_t* __restrict__ rhs_scales_swizzled,                                 \
+        const float* __restrict__ bias,                                                  \
+        float* __restrict__ output,                                                      \
+        int n,                                                                           \
+        int k) {                                                                         \
+        mxfp8_decode_m1_impl<float, float, WPR, RPB>(                                    \
+            src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);                   \
+    }
 
-extern "C" __global__ void mxfp8_decode_m1_bf16_f32(
-    const __nv_bfloat16* __restrict__ src_x,
-    const uint8_t* __restrict__ rhs_data,
-    const uint8_t* __restrict__ rhs_scales_swizzled,
-    const float* __restrict__ bias,
-    float* __restrict__ output,
-    int n,
-    int k) {
-    mxfp8_decode_m1_impl(src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);
-}
+DEFINE_DECODE_M1_VARIANT(w1r8, 1, 8)
+DEFINE_DECODE_M1_VARIANT(w2r4, 2, 4)
+DEFINE_DECODE_M1_VARIANT(w4r1, 4, 1)
 
-extern "C" __global__ void mxfp8_decode_m1_f32_f32(
-    const float* __restrict__ src_x,
-    const uint8_t* __restrict__ rhs_data,
-    const uint8_t* __restrict__ rhs_scales_swizzled,
-    const float* __restrict__ bias,
-    float* __restrict__ output,
-    int n,
-    int k) {
-    mxfp8_decode_m1_impl(src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);
-}
+#undef DEFINE_DECODE_M1_VARIANT
 
 template <typename OutT>
 __device__ __forceinline__ void mxfp8_matmul_t_swizzled_impl(
