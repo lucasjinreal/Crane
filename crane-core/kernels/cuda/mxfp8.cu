@@ -3,15 +3,20 @@
 // OCP MXFP8 (E4M3 elements + E8M0 shared 32-element block scales, OCP MX v1.1
 // expAdj) CUDA kernels:
 //
-// - `mxfp8_quantize_f32`: one warp (32 lanes) per 32-element MXFP8 block.
-//   Checks non-finite values with `__any_sync`, finds warp-wide `max_abs` with
-//   `__shfl_xor_sync`, computes the v1.1 E8M0 scale, and quantizes all 32 lanes
-//   via `<cuda_fp8.h>`.
-// - `mxfp8_matmul_t_f32`: one warp per output element `Y[row, out_col]` for
-//   `Y = lhs @ rhs^T` (`[M, K] @ [N, K]^T -> [M, N]`) with FP32 accumulation.
-//   Portable across CUDA architectures; Blackwell SM120 Tensor Core GEMM plugs
-//   in alongside this reference kernel.
+// - `mxfp8_quantize_swizzled_{f32,bf16}`: one warp (32 lanes) per 32-element
+//   MXFP8 block. Quantizes F32 or BF16 activations into E4M3 and writes E8M0
+//   scales directly into the Blackwell 128x4 swizzled layout consumed by
+//   cuBLASLt `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`.
+// - `mxfp8_decode_m1_{bf16_bf16,bf16_f32,f32_f32}`: single-launch fused decode
+//   kernel for `M = 1`. Cooperatively quantizes `X[K]` into shared memory,
+//   then computes `Y = X_q @ W_q^T (+ bias)` using 16-byte `uint4` loads,
+//   2-wide FP8->FP16->FP32 conversions, and pure FP32 E8M0 exponent scaling
+//   (no FP64 instructions).
+// - `mxfp8_matmul_t_swizzled_{bf16,f32}`: portable `uint4`-vectorized fallback
+//   reading the same 128x4 swizzled scales for non-Blackwell GPUs or shapes
+//   where cuBLASLt MXFP8 is unavailable.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <math.h>
@@ -40,14 +45,35 @@ __device__ __forceinline__ uint8_t e8m0_from_unbiased_exp(int exp) {
     return static_cast<uint8_t>(biased);
 }
 
-__device__ __forceinline__ float e4m3_to_f32(uint8_t bits) {
-    __half_raw h = __nv_cvt_fp8_to_halfraw(bits, __NV_E4M3);
-    return __half2float(*reinterpret_cast<const __half*>(&h));
-}
-
 __device__ __forceinline__ uint8_t f32_to_e4m3(float val) {
     return static_cast<uint8_t>(
         __nv_cvt_float_to_fp8(val, __NV_SATFINITE, __NV_E4M3));
+}
+
+// Computes `partial * 2^(sa - 127) * 2^(sw - 127)` in pure FP32 without FP64.
+// Exact across the full 0..=255 x 0..=255 E8M0 domain (including NaN = 0xFF and
+// extreme exponent sums via `ldexpf`).
+__device__ __forceinline__ float scale_pair_f32(float partial, uint8_t sa, uint8_t sw) {
+    if (sa == 0xFFu || sw == 0xFFu) {
+        return __uint_as_float(0x7FC00000u);  // quiet NaN
+    }
+    const int biased = static_cast<int>(sa) + static_cast<int>(sw) - F32_BIAS;
+    if (static_cast<unsigned>(biased - 1) < 254u) {
+        return partial * __uint_as_float(static_cast<uint32_t>(biased) << 23);
+    }
+    return ldexpf(partial, biased - F32_BIAS);
+}
+
+// Blackwell 128x4 scale-factor swizzle layout expected by cuBLASLt VEC32_UE8M0.
+// `k_blocks_pad` must be a multiple of 4.
+__device__ __forceinline__ size_t swizzle_scale_idx(int row, int kb, int k_blocks_pad) {
+    const int tile_r = row >> 7;
+    const int in_r = row & 127;
+    const int tile_c = kb >> 2;
+    const int in_c = kb & 3;
+    const size_t tile_idx =
+        static_cast<size_t>(tile_r) * static_cast<size_t>(k_blocks_pad >> 2) + tile_c;
+    return tile_idx * 512u + static_cast<size_t>((in_r & 31) * 16 + (in_r >> 5) * 4 + in_c);
 }
 
 __device__ __forceinline__ float warp_sum(float value) {
@@ -59,86 +85,353 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 
-extern "C" __global__ void mxfp8_quantize_f32(
-    const float* __restrict__ src,
-    uint8_t* __restrict__ dst_data,
-    uint8_t* __restrict__ dst_scales,
-    int num_blocks) {
+__device__ __forceinline__ float dot4_e4m3_u32(uint32_t a4, uint32_t w4) {
+    const __half2_raw ah0 =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(a4 & 0xFFFFu), __NV_E4M3);
+    const __half2_raw wh0 =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 & 0xFFFFu), __NV_E4M3);
+    const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&ah0));
+    const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wh0));
+
+    const __half2_raw ah1 =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(a4 >> 16), __NV_E4M3);
+    const __half2_raw wh1 =
+        __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 >> 16), __NV_E4M3);
+    const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&ah1));
+    const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wh1));
+
+    return fmaf(af0.x, wf0.x, fmaf(af0.y, wf0.y, fmaf(af1.x, wf1.x, af1.y * wf1.y)));
+}
+
+__device__ __forceinline__ float dot16_e4m3(uint4 a, uint4 w) {
+    return (dot4_e4m3_u32(a.x, w.x) + dot4_e4m3_u32(a.y, w.y)) +
+           (dot4_e4m3_u32(a.z, w.z) + dot4_e4m3_u32(a.w, w.w));
+}
+
+template <typename T>
+__device__ __forceinline__ float load_f32(const T* ptr, size_t idx);
+
+template <>
+__device__ __forceinline__ float load_f32<float>(const float* ptr, size_t idx) {
+    return ptr[idx];
+}
+
+template <>
+__device__ __forceinline__ float load_f32<__nv_bfloat16>(const __nv_bfloat16* ptr, size_t idx) {
+    return __bfloat162float(ptr[idx]);
+}
+
+template <typename T>
+__device__ __forceinline__ void store_f32(T* ptr, size_t idx, float val);
+
+template <>
+__device__ __forceinline__ void store_f32<float>(float* ptr, size_t idx, float val) {
+    ptr[idx] = val;
+}
+
+template <>
+__device__ __forceinline__ void store_f32<__nv_bfloat16>(
+    __nv_bfloat16* ptr, size_t idx, float val) {
+    ptr[idx] = __float2bfloat16(val);
+}
+
+// Quantizes one 32-element block across the 32 lanes of a warp using OCP MX
+// v1.1 `expAdj`. Returns the lane's E4M3 byte and writes the shared E8M0 scale
+// byte to `*out_scale_bits` on every lane.
+__device__ __forceinline__ uint8_t quantize_warp_val(float val, uint8_t* out_scale_bits) {
     constexpr unsigned mask = 0xffffffffu;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int block_idx = blockIdx.x * 4 + warp;
-    if (block_idx >= num_blocks) return;
-
-    const size_t elem_idx = static_cast<size_t>(block_idx) * MXFP8_BLOCK_SIZE + lane;
-    const float val = src[elem_idx];
-
-    // If any lane in the 32-element block is NaN or +/-Inf, poison the whole block.
     if (__any_sync(mask, !isfinite(val))) {
-        dst_data[elem_idx] = 0x7Fu;
-        if (lane == 0) {
-            dst_scales[block_idx] = 0xFFu;
-        }
-        return;
+        *out_scale_bits = 0xFFu;
+        return 0x7Fu;
     }
 
-    // Warp-wide max(|val|): after 5 XOR shuffles, every lane holds the same max.
     float max_abs = fabsf(val);
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         max_abs = fmaxf(max_abs, __shfl_xor_sync(mask, max_abs, offset));
     }
 
-    // OCP MX v1.1 expAdj: bump exponent by +1 when max_abs mantissa > 1.75 (0x600000).
     const uint32_t max_bits = __float_as_uint(max_abs);
     const int exp_adj = ((max_bits & 0x7FFFFFu) > E4M3_MAX_MANTISSA_F32) ? 1 : 0;
     const int shared_exp =
         static_cast<int>((max_bits >> 23) & 0xFFu) - (F32_BIAS + E4M3_EMAX) + exp_adj;
     const uint8_t scale_bits = e8m0_from_unbiased_exp(shared_exp);
+    *out_scale_bits = scale_bits;
 
-    if (lane == 0) {
-        dst_scales[block_idx] = scale_bits;
-    }
-    const float scale_f32 = e8m0_to_f32(scale_bits);
-    dst_data[elem_idx] = f32_to_e4m3(val / scale_f32);
+    // For normal scales 1..=253, 1 / 2^(s - 127) = 2^((254 - s) - 127) is an
+    // exact normal FP32 power of two, making multiplication bit-identical to
+    // division while avoiding slow FP32 division.
+    const float scaled =
+        (scale_bits >= 1u && scale_bits <= 253u)
+            ? (val * __uint_as_float(static_cast<uint32_t>(254u - scale_bits) << 23))
+            : (val / e8m0_to_f32(scale_bits));
+    return f32_to_e4m3(scaled);
 }
 
-extern "C" __global__ void mxfp8_matmul_t_f32(
-    const uint8_t* __restrict__ lhs_data,
-    const uint8_t* __restrict__ lhs_scales,
+template <typename InT>
+__device__ __forceinline__ void mxfp8_quantize_swizzled_impl(
+    const InT* __restrict__ src,
+    uint8_t* __restrict__ dst_data,
+    uint8_t* __restrict__ dst_scales_swizzled,
+    int m,
+    int k_blocks) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int block_idx = blockIdx.x * 4 + warp;
+    const int total_blocks = m * k_blocks;
+    if (block_idx >= total_blocks) return;
+
+    const size_t elem_idx = static_cast<size_t>(block_idx) * MXFP8_BLOCK_SIZE + lane;
+    const float val = load_f32(src, elem_idx);
+    uint8_t scale_bits = 0;
+    dst_data[elem_idx] = quantize_warp_val(val, &scale_bits);
+
+    if (lane == 0) {
+        const int row = block_idx / k_blocks;
+        const int kb = block_idx - row * k_blocks;
+        const int k_blocks_pad = (k_blocks + 3) & ~3;
+        dst_scales_swizzled[swizzle_scale_idx(row, kb, k_blocks_pad)] = scale_bits;
+    }
+}
+
+extern "C" __global__ void mxfp8_quantize_swizzled_f32(
+    const float* __restrict__ src,
+    uint8_t* __restrict__ dst_data,
+    uint8_t* __restrict__ dst_scales_swizzled,
+    int m,
+    int k_blocks) {
+    mxfp8_quantize_swizzled_impl(src, dst_data, dst_scales_swizzled, m, k_blocks);
+}
+
+extern "C" __global__ void mxfp8_quantize_swizzled_bf16(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_data,
+    uint8_t* __restrict__ dst_scales_swizzled,
+    int m,
+    int k_blocks) {
+    mxfp8_quantize_swizzled_impl(src, dst_data, dst_scales_swizzled, m, k_blocks);
+}
+
+template <typename InT, typename OutT>
+__device__ __forceinline__ void mxfp8_decode_m1_impl(
+    const InT* __restrict__ src_x,
     const uint8_t* __restrict__ rhs_data,
-    const uint8_t* __restrict__ rhs_scales,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const OutT* __restrict__ bias,
+    OutT* __restrict__ output,
+    int n,
+    int k) {
+    extern __shared__ uint8_t smem[];
+    uint8_t* sh_x_data = smem;
+    uint8_t* sh_x_scales = smem + k;
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int k_blocks = k >> 5;
+    const int k_blocks_pad = (k_blocks + 3) & ~3;
+
+    // Phase 1: Cooperatively quantize X[0..K] into shared memory across 4 warps.
+    for (int kb = warp; kb < k_blocks; kb += 4) {
+        const size_t elem_idx = static_cast<size_t>(kb) * MXFP8_BLOCK_SIZE + lane;
+        const float val = load_f32(src_x, elem_idx);
+        uint8_t scale_bits = 0;
+        sh_x_data[elem_idx] = quantize_warp_val(val, &scale_bits);
+        if (lane == 0) {
+            sh_x_scales[kb] = scale_bits;
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: One warp per output row using 16-byte uint4 loads (512 elems/iter).
+    const int out_col = blockIdx.x * 4 + warp;
+    if (out_col >= n) return;
+
+    const uint8_t* w_row = rhs_data + static_cast<size_t>(out_col) * k;
+    const int tile_r = out_col >> 7;
+    const int in_r = out_col & 127;
+    const size_t w_scale_row_base =
+        static_cast<size_t>(tile_r) * static_cast<size_t>(k_blocks_pad >> 2) * 512u +
+        static_cast<size_t>((in_r & 31) * 16 + (in_r >> 5) * 4);
+
+    const int lane_half_block = lane >> 1;
+    const int lane_tile_c = lane_half_block >> 2;
+    const int lane_in_c = lane_half_block & 3;
+
+    float acc = 0.0f;
+    int k_base = 0;
+    for (; k_base + 512 <= k; k_base += 512) {
+        const size_t elem_off = static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
+        const uint4 a_vec = *reinterpret_cast<const uint4*>(sh_x_data + elem_off);
+        const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
+        const float partial = dot16_e4m3(a_vec, w_vec);
+
+        const int kb = (k_base >> 5) + lane_half_block;
+        const uint8_t sa = sh_x_scales[kb];
+        const size_t sw_idx =
+            w_scale_row_base + static_cast<size_t>((k_base >> 7) + lane_tile_c) * 512u + lane_in_c;
+        const uint8_t sw = rhs_scales_swizzled[sw_idx];
+        acc += scale_pair_f32(partial, sa, sw);
+    }
+
+    const int rem = k - k_base;
+    if (rem > 0 && lane * 16 < rem) {
+        const size_t elem_off = static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
+        const uint4 a_vec = *reinterpret_cast<const uint4*>(sh_x_data + elem_off);
+        const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
+        const float partial = dot16_e4m3(a_vec, w_vec);
+
+        const int kb = (k_base >> 5) + lane_half_block;
+        const uint8_t sa = sh_x_scales[kb];
+        const size_t sw_idx =
+            w_scale_row_base + static_cast<size_t>((k_base >> 7) + lane_tile_c) * 512u + lane_in_c;
+        const uint8_t sw = rhs_scales_swizzled[sw_idx];
+        acc += scale_pair_f32(partial, sa, sw);
+    }
+
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        if (bias != nullptr) {
+            acc += load_f32(bias, static_cast<size_t>(out_col));
+        }
+        store_f32(output, static_cast<size_t>(out_col), acc);
+    }
+}
+
+extern "C" __global__ void mxfp8_decode_m1_bf16_bf16(
+    const __nv_bfloat16* __restrict__ src_x,
+    const uint8_t* __restrict__ rhs_data,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ output,
+    int n,
+    int k) {
+    mxfp8_decode_m1_impl(src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);
+}
+
+extern "C" __global__ void mxfp8_decode_m1_bf16_f32(
+    const __nv_bfloat16* __restrict__ src_x,
+    const uint8_t* __restrict__ rhs_data,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const float* __restrict__ bias,
     float* __restrict__ output,
+    int n,
+    int k) {
+    mxfp8_decode_m1_impl(src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);
+}
+
+extern "C" __global__ void mxfp8_decode_m1_f32_f32(
+    const float* __restrict__ src_x,
+    const uint8_t* __restrict__ rhs_data,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int n,
+    int k) {
+    mxfp8_decode_m1_impl(src_x, rhs_data, rhs_scales_swizzled, bias, output, n, k);
+}
+
+template <typename OutT>
+__device__ __forceinline__ void mxfp8_matmul_t_swizzled_impl(
+    const uint8_t* __restrict__ lhs_data,
+    const uint8_t* __restrict__ lhs_scales_swizzled,
+    const uint8_t* __restrict__ rhs_data,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const OutT* __restrict__ bias,
+    OutT* __restrict__ output,
     int m,
     int n,
     int k) {
-    // 4 warps (128 threads) per block -> 4 independent output features per block.
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int out_col = blockIdx.x * 4 + warp;
     const int row = blockIdx.y;
     if (out_col >= n || row >= m) return;
 
-    const int k_blocks = k / MXFP8_BLOCK_SIZE;
-    const uint8_t* lhs_row_data = lhs_data + static_cast<size_t>(row) * k;
-    const uint8_t* lhs_row_scales = lhs_scales + static_cast<size_t>(row) * k_blocks;
-    const uint8_t* rhs_row_data = rhs_data + static_cast<size_t>(out_col) * k;
-    const uint8_t* rhs_row_scales = rhs_scales + static_cast<size_t>(out_col) * k_blocks;
+    const int k_blocks = k >> 5;
+    const int k_blocks_pad = (k_blocks + 3) & ~3;
+    const size_t k_tiles = static_cast<size_t>(k_blocks_pad >> 2);
+
+    const uint8_t* a_row = lhs_data + static_cast<size_t>(row) * k;
+    const uint8_t* w_row = rhs_data + static_cast<size_t>(out_col) * k;
+
+    const int a_tile_r = row >> 7;
+    const int a_in_r = row & 127;
+    const size_t a_scale_row_base =
+        static_cast<size_t>(a_tile_r) * k_tiles * 512u +
+        static_cast<size_t>((a_in_r & 31) * 16 + (a_in_r >> 5) * 4);
+
+    const int w_tile_r = out_col >> 7;
+    const int w_in_r = out_col & 127;
+    const size_t w_scale_row_base =
+        static_cast<size_t>(w_tile_r) * k_tiles * 512u +
+        static_cast<size_t>((w_in_r & 31) * 16 + (w_in_r >> 5) * 4);
+
+    const int lane_half_block = lane >> 1;
+    const int lane_tile_c = lane_half_block >> 2;
+    const int lane_in_c = lane_half_block & 3;
 
     float acc = 0.0f;
-    for (int b = 0; b < k_blocks; ++b) {
-        const size_t offset = static_cast<size_t>(b) * MXFP8_BLOCK_SIZE + lane;
-        const float a = e4m3_to_f32(lhs_row_data[offset]);
-        const float w = e4m3_to_f32(rhs_row_data[offset]);
-        const float block_dot = warp_sum(a * w);
-        if (lane == 0) {
-            const double scale_prod = static_cast<double>(e8m0_to_f32(lhs_row_scales[b])) *
-                                      static_cast<double>(e8m0_to_f32(rhs_row_scales[b]));
-            acc += static_cast<float>(static_cast<double>(block_dot) * scale_prod);
-        }
+    int k_base = 0;
+    for (; k_base + 512 <= k; k_base += 512) {
+        const size_t elem_off = static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
+        const uint4 a_vec = *reinterpret_cast<const uint4*>(a_row + elem_off);
+        const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
+        const float partial = dot16_e4m3(a_vec, w_vec);
+
+        const size_t tile_off =
+            static_cast<size_t>((k_base >> 7) + lane_tile_c) * 512u + lane_in_c;
+        const uint8_t sa = lhs_scales_swizzled[a_scale_row_base + tile_off];
+        const uint8_t sw = rhs_scales_swizzled[w_scale_row_base + tile_off];
+        acc += scale_pair_f32(partial, sa, sw);
     }
 
-    if (lane == 0) {
-        output[static_cast<size_t>(row) * n + out_col] = acc;
+    const int rem = k - k_base;
+    if (rem > 0 && lane * 16 < rem) {
+        const size_t elem_off = static_cast<size_t>(k_base) + static_cast<size_t>(lane) * 16u;
+        const uint4 a_vec = *reinterpret_cast<const uint4*>(a_row + elem_off);
+        const uint4 w_vec = *reinterpret_cast<const uint4*>(w_row + elem_off);
+        const float partial = dot16_e4m3(a_vec, w_vec);
+
+        const size_t tile_off =
+            static_cast<size_t>((k_base >> 7) + lane_tile_c) * 512u + lane_in_c;
+        const uint8_t sa = lhs_scales_swizzled[a_scale_row_base + tile_off];
+        const uint8_t sw = rhs_scales_swizzled[w_scale_row_base + tile_off];
+        acc += scale_pair_f32(partial, sa, sw);
     }
+
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        if (bias != nullptr) {
+            acc += load_f32(bias, static_cast<size_t>(out_col));
+        }
+        store_f32(output, static_cast<size_t>(row) * n + out_col, acc);
+    }
+}
+
+extern "C" __global__ void mxfp8_matmul_t_swizzled_f32(
+    const uint8_t* __restrict__ lhs_data,
+    const uint8_t* __restrict__ lhs_scales_swizzled,
+    const uint8_t* __restrict__ rhs_data,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int m,
+    int n,
+    int k) {
+    mxfp8_matmul_t_swizzled_impl(
+        lhs_data, lhs_scales_swizzled, rhs_data, rhs_scales_swizzled, bias, output, m, n, k);
+}
+
+extern "C" __global__ void mxfp8_matmul_t_swizzled_bf16(
+    const uint8_t* __restrict__ lhs_data,
+    const uint8_t* __restrict__ lhs_scales_swizzled,
+    const uint8_t* __restrict__ rhs_data,
+    const uint8_t* __restrict__ rhs_scales_swizzled,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ output,
+    int m,
+    int n,
+    int k) {
+    mxfp8_matmul_t_swizzled_impl(
+        lhs_data, lhs_scales_swizzled, rhs_data, rhs_scales_swizzled, bias, output, m, n, k);
 }

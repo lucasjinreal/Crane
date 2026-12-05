@@ -274,12 +274,96 @@ fn mxfp8_scale_matches_f64_ceil_reference_across_all_binades() {
 }
 
 #[cfg(feature = "cuda")]
+fn assert_cuda_shape_matches_cpu(
+    linear_cpu: &Mxfp8Linear,
+    linear_gpu: &Mxfp8Linear,
+    linear_bf16_bias_cpu: &Mxfp8Linear,
+    linear_bf16_bias_gpu: &Mxfp8Linear,
+    x_cpu: &Tensor,
+    cpu: &Device,
+    cuda: &Device,
+) -> crane_core::Result<()> {
+    let shape = x_cpu.dims();
+    let (out_features, in_features) = (linear_cpu.out_features(), linear_cpu.in_features());
+    let x_gpu = x_cpu.to_device(cuda)?;
+
+    // 1. F32 input -> F32 output must match CPU reference within 1e-4.
+    let y_cpu = linear_cpu
+        .forward_f32(x_cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let y_gpu = linear_gpu
+        .forward_f32(&x_gpu)?
+        .to_device(cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    assert_eq!(y_cpu.len(), y_gpu.len());
+    let max_diff = y_cpu
+        .iter()
+        .zip(&y_gpu)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "CUDA MXFP8 F32 diverged on weight=({out_features}x{in_features}) shape={shape:?}: max_abs_diff={max_diff}"
+    );
+
+    // 2. BF16 input -> F32 output must match CPU BF16-input reference within 1e-4.
+    let x_bf16_cpu = x_cpu.to_dtype(DType::BF16)?;
+    let x_bf16_gpu = x_bf16_cpu.to_device(cuda)?;
+    let y_bf16_f32_cpu = linear_cpu
+        .forward_f32(&x_bf16_cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let y_bf16_f32_gpu = linear_gpu
+        .forward_f32(&x_bf16_gpu)?
+        .to_device(cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let bf16_in_diff = y_bf16_f32_cpu
+        .iter()
+        .zip(&y_bf16_f32_gpu)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        bf16_in_diff < 1e-4,
+        "CUDA MXFP8 BF16->F32 diverged on weight=({out_features}x{in_features}) shape={shape:?}: max_abs_diff={bf16_in_diff}"
+    );
+
+    // 3. BF16 input + BF16 bias -> native BF16 output (fused epilogue / decode).
+    let y_bf16_cpu = linear_bf16_bias_cpu
+        .forward(&x_bf16_cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let y_bf16_gpu_tensor = linear_bf16_bias_gpu.forward(&x_bf16_gpu)?;
+    assert_eq!(y_bf16_gpu_tensor.dtype(), DType::BF16);
+    assert!(y_bf16_gpu_tensor.device().is_cuda());
+    let y_bf16_gpu = y_bf16_gpu_tensor
+        .to_dtype(DType::F32)?
+        .to_device(cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let err_sq: f64 = y_bf16_cpu
+        .iter()
+        .zip(&y_bf16_gpu)
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum();
+    let ref_sq: f64 = y_bf16_cpu.iter().map(|&a| f64::from(a).powi(2)).sum();
+    let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
+    assert!(
+        rel_l2 < 1e-2,
+        "CUDA MXFP8 BF16->BF16 diverged on weight=({out_features}x{in_features}) shape={shape:?}: rel_l2={rel_l2}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
     let cpu = Device::Cpu;
     let cuda = Device::new_cuda(0)?;
-    let (out_features, in_features) = (64usize, 128usize);
 
     let mut state = 0x517C_C1B7_2722_0A95u64;
     let mut next_val = || -> f32 {
@@ -294,55 +378,51 @@ fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
         sum
     };
 
-    let w_vals: Vec<f32> = (0..out_features * in_features)
-        .map(|_| next_val() * 0.5)
-        .collect();
-    let b_vals: Vec<f32> = (0..out_features).map(|_| next_val() * 0.1).collect();
+    // Cover both non-128-multiple (192x160) and tile-aligned (256x512) weights
+    // so multi-tile 128x4 swizzle, padding, and K%512 tails are all verified on
+    // decode (M=1) and cuBLASLt Tensor Core prefill (M>1).
+    for (out_features, in_features) in [(192usize, 160usize), (256, 512)] {
+        let w_vals: Vec<f32> = (0..out_features * in_features)
+            .map(|_| next_val() * 0.5)
+            .collect();
+        let b_vals: Vec<f32> = (0..out_features).map(|_| next_val() * 0.1).collect();
 
-    let w_cpu = Tensor::from_vec(w_vals, (out_features, in_features), &cpu)?;
-    let b_cpu = Tensor::from_vec(b_vals, out_features, &cpu)?;
+        let w_cpu = Tensor::from_vec(w_vals, (out_features, in_features), &cpu)?;
+        let b_cpu = Tensor::from_vec(b_vals, out_features, &cpu)?;
 
-    let linear_cpu = Mxfp8Linear::from_weight(&w_cpu, Some(b_cpu))?;
-    let linear_gpu = linear_cpu.to_device(&cuda)?;
-    assert!(linear_gpu.weight().is_none());
-    assert!(linear_gpu.cuda_tensors().is_some());
+        let linear_cpu = Mxfp8Linear::from_weight(&w_cpu, Some(b_cpu.clone()))?;
+        let linear_gpu = linear_cpu.to_device(&cuda)?;
+        assert!(linear_gpu.weight().is_none());
+        assert!(linear_gpu.cuda_tensors().is_some());
 
-    // Round-trip Cuda -> Cpu preserves quantized weights bit-for-bit.
-    let roundtrip_cpu = linear_gpu.to_device(&cpu)?;
-    assert_eq!(roundtrip_cpu.weight(), linear_cpu.weight());
+        // Round-trip Cuda -> Cpu preserves quantized weights and scales bit-for-bit.
+        let roundtrip_cpu = linear_gpu.to_device(&cpu)?;
+        assert_eq!(roundtrip_cpu.weight(), linear_cpu.weight());
 
-    // Compare CPU reference vs CUDA kernel on both decode and prefill shapes.
-    for shape in [&[1usize, 1, in_features][..], &[4, 16, in_features][..]] {
-        let count: usize = shape.iter().product();
-        let x_vals: Vec<f32> = (0..count).map(|_| next_val()).collect();
-        let x_cpu = Tensor::from_vec(x_vals, shape, &cpu)?;
-        let x_gpu = x_cpu.to_device(&cuda)?;
+        let linear_bf16_bias_cpu =
+            Mxfp8Linear::from_weight(&w_cpu, Some(b_cpu.to_dtype(DType::BF16)?))?;
+        let linear_bf16_bias_gpu = linear_bf16_bias_cpu.to_device(&cuda)?;
 
-        let y_cpu = linear_cpu
-            .forward_f32(&x_cpu)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let y_gpu = linear_gpu
-            .forward_f32(&x_gpu)?
-            .to_device(&cpu)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        let shapes: [&[usize]; 3] = [
+            &[1, 1, in_features],  // single-launch fused M=1 decode
+            &[5, in_features],     // non-128-multiple M prefill (padded scale tiles)
+            &[2, 64, in_features], // M=128 exact-tile prefill (cuBLASLt SM120)
+        ];
 
-        assert_eq!(y_cpu.len(), y_gpu.len());
-        let max_diff = y_cpu
-            .iter()
-            .zip(&y_gpu)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_diff < 1e-4,
-            "CUDA MXFP8 diverged from CPU reference on shape {shape:?}: max_abs_diff={max_diff}"
-        );
-
-        // Also verify BF16 input/output dtype preservation on GPU.
-        let y_bf16 = linear_gpu.forward(&x_gpu.to_dtype(DType::BF16)?)?;
-        assert_eq!(y_bf16.dtype(), DType::BF16);
-        assert!(y_bf16.device().is_cuda());
+        for shape in shapes {
+            let count: usize = shape.iter().product();
+            let x_vals: Vec<f32> = (0..count).map(|_| next_val()).collect();
+            let x_cpu = Tensor::from_vec(x_vals, shape, &cpu)?;
+            assert_cuda_shape_matches_cpu(
+                &linear_cpu,
+                &linear_gpu,
+                &linear_bf16_bias_cpu,
+                &linear_bf16_bias_gpu,
+                &x_cpu,
+                &cpu,
+                &cuda,
+            )?;
+        }
     }
 
     Ok(())

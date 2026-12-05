@@ -70,7 +70,7 @@ fn main() -> anyhow::Result<()> {
         (1.0 - fp8_mib / bf16_mib) * 100.0
     );
 
-    for m in [1usize, 128, 512] {
+    for m in [1usize, 128, 512, 2048] {
         let mode = if m == 1 { "decode" } else { "prefill" };
         let x_bf16 =
             Tensor::randn(0.0f32, 1.0, (m, in_features), &device)?.to_dtype(DType::BF16)?;

@@ -8,10 +8,69 @@ use candle_core::{DType, Device, Module, Result, Tensor, bail};
 
 use crate::quantized::fp8::{MXFP8_BLOCK_SIZE, Mxfp8Matrix};
 
+const SCALE_TILE_ROWS: usize = 128;
+const SCALE_TILE_COLS: usize = 4;
+const SCALE_TILE_BYTES: usize = SCALE_TILE_ROWS * SCALE_TILE_COLS;
+
+/// Total padded byte length of a Blackwell `128x4` swizzled `E8M0` scale table
+/// for a matrix with `rows` rows and `k_blocks` 32-element blocks per row.
+#[must_use]
+pub(crate) const fn swizzled_scales_len(rows: usize, k_blocks: usize) -> usize {
+    let rows_pad = rows.div_ceil(SCALE_TILE_ROWS) * SCALE_TILE_ROWS;
+    let k_blocks_pad = k_blocks.div_ceil(SCALE_TILE_COLS) * SCALE_TILE_COLS;
+    rows_pad * k_blocks_pad
+}
+
+/// Linear byte index in the Blackwell `128x4` swizzled `E8M0` scale layout
+/// expected by `cuBLASLt` `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`.
+#[must_use]
+pub(crate) const fn swizzled_scale_index(row: usize, kb: usize, k_blocks_pad: usize) -> usize {
+    let tile_r = row / SCALE_TILE_ROWS;
+    let in_r = row % SCALE_TILE_ROWS;
+    let tile_c = kb / SCALE_TILE_COLS;
+    let in_c = kb % SCALE_TILE_COLS;
+    let tile_idx = tile_r * (k_blocks_pad / SCALE_TILE_COLS) + tile_c;
+    tile_idx * SCALE_TILE_BYTES + (in_r % 32) * 16 + (in_r / 32) * 4 + in_c
+}
+
+/// Packs row-major `[rows, k_blocks]` `E8M0` scales into the zero-padded
+/// Blackwell `128x4` swizzled layout.
+#[must_use]
+pub(crate) fn swizzle_scales_128x4(scales: &[u8], rows: usize, k_blocks: usize) -> Vec<u8> {
+    let k_blocks_pad = k_blocks.div_ceil(SCALE_TILE_COLS) * SCALE_TILE_COLS;
+    let mut out = vec![0u8; swizzled_scales_len(rows, k_blocks)];
+    for row in 0..rows {
+        let src_row = &scales[row * k_blocks..(row + 1) * k_blocks];
+        for (kb, &scale) in src_row.iter().enumerate() {
+            out[swizzled_scale_index(row, kb, k_blocks_pad)] = scale;
+        }
+    }
+    out
+}
+
+/// Unpacks a Blackwell `128x4` swizzled `E8M0` scale buffer back into
+/// row-major `[rows, k_blocks]` bytes.
+#[must_use]
+pub(crate) fn unswizzle_scales_128x4(swizzled: &[u8], rows: usize, k_blocks: usize) -> Vec<u8> {
+    let k_blocks_pad = k_blocks.div_ceil(SCALE_TILE_COLS) * SCALE_TILE_COLS;
+    let mut out = vec![0u8; rows * k_blocks];
+    for row in 0..rows {
+        let dst_row = &mut out[row * k_blocks..(row + 1) * k_blocks];
+        for (kb, dst) in dst_row.iter_mut().enumerate() {
+            *dst = swizzled[swizzled_scale_index(row, kb, k_blocks_pad)];
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 enum Mxfp8Storage {
     Cpu(Arc<Mxfp8Matrix>),
-    Cuda { data: Tensor, scales: Tensor },
+    Cuda {
+        data: Tensor,
+        /// `E8M0` scales packed in Blackwell `128x4` swizzled layout.
+        scales: Tensor,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -51,13 +110,12 @@ impl Mxfp8Linear {
         let storage = if device.is_cpu() {
             Mxfp8Storage::Cpu(Arc::new(weight))
         } else if device.is_cuda() {
+            let k_blocks = cols / MXFP8_BLOCK_SIZE;
+            let swizzled = swizzle_scales_128x4(&weight.scales_bytes(), rows, k_blocks);
+            let swizzled_len = swizzled.len();
             Mxfp8Storage::Cuda {
                 data: Tensor::from_vec(weight.data_bytes(), (rows, cols), &device)?,
-                scales: Tensor::from_vec(
-                    weight.scales_bytes(),
-                    (rows, cols / MXFP8_BLOCK_SIZE),
-                    &device,
-                )?,
+                scales: Tensor::from_vec(swizzled, swizzled_len, &device)?,
             }
         } else {
             bail!("Mxfp8Linear only supports CPU and CUDA devices, got {device:?}");
@@ -104,8 +162,8 @@ impl Mxfp8Linear {
         }
     }
 
-    /// Returns the GPU-resident `(data, scales)` `U8` tensors when this layer
-    /// lives on CUDA, or `None` when it lives on CPU.
+    /// Returns the GPU-resident `(data, swizzled_scales)` `U8` tensors when
+    /// this layer lives on CUDA, or `None` when it lives on CPU.
     #[must_use]
     pub fn cuda_tensors(&self) -> Option<(&Tensor, &Tensor)> {
         match &self.storage {
@@ -141,15 +199,16 @@ impl Mxfp8Linear {
     /// Returns an error if `device` is neither CPU nor CUDA, or if transferring
     /// weights, scales, or bias fails.
     pub fn to_device(&self, device: &Device) -> Result<Self> {
+        let k_blocks = self.cols / MXFP8_BLOCK_SIZE;
         let storage = match (&self.storage, device) {
             (Mxfp8Storage::Cpu(w), Device::Cpu) => Mxfp8Storage::Cpu(Arc::clone(w)),
-            (Mxfp8Storage::Cpu(w), Device::Cuda(_)) => Mxfp8Storage::Cuda {
-                data: Tensor::from_vec(w.data_bytes(), (self.rows, self.cols), device)?,
-                scales: Tensor::from_vec(
-                    w.scales_bytes(),
-                    (self.rows, self.cols / MXFP8_BLOCK_SIZE),
-                    device,
-                )?,
+            (Mxfp8Storage::Cpu(w), Device::Cuda(_)) => {
+                let swizzled = swizzle_scales_128x4(&w.scales_bytes(), self.rows, k_blocks);
+                let swizzled_len = swizzled.len();
+                Mxfp8Storage::Cuda {
+                    data: Tensor::from_vec(w.data_bytes(), (self.rows, self.cols), device)?,
+                    scales: Tensor::from_vec(swizzled, swizzled_len, device)?,
+                }
             },
             (Mxfp8Storage::Cuda { data, scales }, Device::Cuda(_)) => Mxfp8Storage::Cuda {
                 data: data.to_device(device)?,
@@ -160,10 +219,11 @@ impl Mxfp8Linear {
                     .to_device(&Device::Cpu)?
                     .flatten_all()?
                     .to_vec1::<u8>()?;
-                let scales_bytes = scales
+                let swizzled_bytes = scales
                     .to_device(&Device::Cpu)?
                     .flatten_all()?
                     .to_vec1::<u8>()?;
+                let scales_bytes = unswizzle_scales_128x4(&swizzled_bytes, self.rows, k_blocks);
                 let mat = Mxfp8Matrix::from_parts(self.rows, self.cols, data_bytes, scales_bytes)?;
                 Mxfp8Storage::Cpu(Arc::new(mat))
             },
@@ -185,32 +245,7 @@ impl Mxfp8Linear {
         })
     }
 
-    /// Runs the linear projection and casts the result back to `xs.dtype()`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if [`Self::forward_f32`] or the output dtype cast fails.
-    pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let dtype = xs.dtype();
-        let out = self.forward_f32(xs)?;
-        if dtype == DType::F32 {
-            Ok(out)
-        } else {
-            out.to_dtype(dtype)
-        }
-    }
-
-    /// Runs the linear projection and returns `F32` outputs.
-    ///
-    /// Execution strictly stays on `self.device` and never silently falls back
-    /// from GPU to CPU.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `xs` has rank 0, its last dimension does not match
-    /// `self.cols`, `xs.device()` does not match `self.device`, or the
-    /// underlying MXFP8 matmul/bias add fails.
-    pub fn forward_f32(&self, xs: &Tensor) -> Result<Tensor> {
+    fn validate_input(&self, xs: &Tensor) -> Result<(usize, Vec<usize>)> {
         let dims = xs.dims();
         let Some(&cols) = dims.last() else {
             bail!("mxfp8 linear expects input rank >= 1");
@@ -228,24 +263,58 @@ impl Mxfp8Linear {
                 self.device
             );
         }
-
         let m: usize = dims[..dims.len() - 1].iter().product();
         let mut out_dims = dims.to_vec();
         if let Some(last) = out_dims.last_mut() {
             *last = self.rows;
         }
+        Ok((m, out_dims))
+    }
 
-        let out = match &self.storage {
-            Mxfp8Storage::Cpu(weight) => {
-                let x_vals = xs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-                let x_q = Mxfp8Matrix::from_f32(&x_vals, m, cols)?;
-                let out_vals = x_q.matmul_t(weight)?;
-                Tensor::from_vec(out_vals, out_dims, &self.device)?
+    /// Runs the linear projection and returns outputs in `xs.dtype()`.
+    ///
+    /// On CUDA with `BF16` inputs, quantization, GEMM/decode, bias addition,
+    /// and output writing stay natively in `BF16` with `F32` accumulation and
+    /// no intermediate `F32` cast tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation, the MXFP8 linear op, or an output dtype
+    /// cast fails.
+    pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let dtype = xs.dtype();
+        match &self.storage {
+            Mxfp8Storage::Cpu(_) => {
+                let out = self.forward_f32(xs)?;
+                if dtype == DType::F32 {
+                    Ok(out)
+                } else {
+                    out.to_dtype(dtype)
+                }
             },
             Mxfp8Storage::Cuda { data, scales } => {
+                let _ = self.validate_input(xs)?;
                 #[cfg(feature = "cuda")]
                 {
-                    super::cuda::linear_f32(xs, data, scales, self.rows, self.cols)?
+                    let native_out = if matches!(dtype, DType::BF16 | DType::F32) {
+                        dtype
+                    } else {
+                        DType::F32
+                    };
+                    let out = super::cuda::linear(
+                        xs,
+                        data,
+                        scales,
+                        self.bias.as_ref(),
+                        self.rows,
+                        self.cols,
+                        native_out,
+                    )?;
+                    if native_out == dtype {
+                        Ok(out)
+                    } else {
+                        out.to_dtype(dtype)
+                    }
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
@@ -255,12 +324,55 @@ impl Mxfp8Linear {
                     )
                 }
             },
-        };
+        }
+    }
 
-        if let Some(ref bias) = self.bias {
-            out.broadcast_add(&bias.to_dtype(DType::F32)?)
-        } else {
-            Ok(out)
+    /// Runs the linear projection and returns `F32` outputs.
+    ///
+    /// Execution strictly stays on `self.device` and never silently falls back
+    /// from GPU to CPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `xs` has rank 0, its last dimension does not match
+    /// `self.cols`, `xs.device()` does not match `self.device`, or the
+    /// underlying MXFP8 matmul/bias add fails.
+    pub fn forward_f32(&self, xs: &Tensor) -> Result<Tensor> {
+        let (m, out_dims) = self.validate_input(xs)?;
+
+        match &self.storage {
+            Mxfp8Storage::Cpu(weight) => {
+                let x_vals = xs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let x_q = Mxfp8Matrix::from_f32(&x_vals, m, self.cols)?;
+                let out_vals = x_q.matmul_t(weight)?;
+                let out = Tensor::from_vec(out_vals, out_dims, &self.device)?;
+                if let Some(ref bias) = self.bias {
+                    out.broadcast_add(&bias.to_dtype(DType::F32)?)
+                } else {
+                    Ok(out)
+                }
+            },
+            Mxfp8Storage::Cuda { data, scales } => {
+                #[cfg(feature = "cuda")]
+                {
+                    super::cuda::linear(
+                        xs,
+                        data,
+                        scales,
+                        self.bias.as_ref(),
+                        self.rows,
+                        self.cols,
+                        DType::F32,
+                    )
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (data, scales);
+                    bail!(
+                        "CUDA MXFP8 execution requires building crane-core with `--features cuda`"
+                    )
+                }
+            },
         }
     }
 }
@@ -274,6 +386,26 @@ impl Module for Mxfp8Linear {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swizzle_128x4_roundtrip_and_index_geometry() {
+        // Test both exact-tile (256x8) and non-multiple (165x5, 3x2) shapes.
+        for (rows, k_blocks) in [(256usize, 8usize), (166, 6), (3, 2), (128, 4)] {
+            let src: Vec<u8> = (0..rows * k_blocks)
+                .map(|i| u8::try_from((i * 37 + 11) % 251).expect("mod 251 fits u8"))
+                .collect();
+            let swizzled = swizzle_scales_128x4(&src, rows, k_blocks);
+            assert_eq!(swizzled.len(), swizzled_scales_len(rows, k_blocks));
+            let recovered = unswizzle_scales_128x4(&swizzled, rows, k_blocks);
+            assert_eq!(recovered, src);
+        }
+
+        // Spot-check the NVIDIA Blackwell 128x4 formula on tile_r=1, in_r=37, tile_c=1, in_c=1.
+        // k_blocks=64 -> k_blocks_pad=64 -> 16 K-tiles per row tile.
+        // tile_idx = 1 * 16 + 1 = 17 -> 17 * 512 = 8704
+        // (37 % 32) * 16 + (37 / 32) * 4 + 1 = 5 * 16 + 1 * 4 + 1 = 85 -> 8789.
+        assert_eq!(swizzled_scale_index(165, 5, 64), 8789);
+    }
 
     #[test]
     fn forward_1d_2d_3d_shapes_and_bias() -> Result<()> {
@@ -319,8 +451,11 @@ mod tests {
         let y3 = linear.forward(&x3)?;
         assert_eq!(y3.dims(), &[2, 2, 3]);
         let y3_flat = y3.flatten_all()?.to_vec1::<f32>()?;
-        for chunk in y3_flat.chunks_exact(3) {
-            assert_eq!(chunk, expected);
+        let expected_bits = expected.map(f32::to_bits);
+        let (chunks, rem) = y3_flat.as_chunks::<3>();
+        assert!(rem.is_empty());
+        for &chunk in chunks {
+            assert_eq!(chunk.map(f32::to_bits), expected_bits);
         }
         Ok(())
     }
