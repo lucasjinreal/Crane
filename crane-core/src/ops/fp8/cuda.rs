@@ -433,6 +433,16 @@ mod cublaslt_mxfp8 {
         })
     }
 
+    fn to_u64(val: usize, name: &str) -> Result<u64> {
+        u64::try_from(val)
+            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt {name} ({val}) overflows u64")))
+    }
+
+    fn to_i64(val: usize, name: &str) -> Result<i64> {
+        i64::try_from(val)
+            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt {name} ({val}) overflows i64")))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_plan(
         handle: sys::cublasLtHandle_t,
@@ -449,22 +459,14 @@ mod cublaslt_mxfp8 {
         use sys::cublasLtMatmulMatrixScale_t as S;
         use sys::cublasLtMatmulPreferenceAttributes_t as P;
 
-        let batch_rows = u64::try_from(m)
-            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt m ({m}) overflows u64")))?;
-        let out_cols = u64::try_from(n)
-            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt n ({n}) overflows u64")))?;
-        let inner_k = u64::try_from(k)
-            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt k ({k}) overflows u64")))?;
-        let ld_out = i64::try_from(n)
-            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt n ({n}) overflows i64")))?;
-        let ld_inner = i64::try_from(k)
-            .map_err(|_| Error::Msg(format!("mxfp8 cuBLASLt k ({k}) overflows i64")))?;
-
+        let (batch_rows, out_cols, inner_k) = (to_u64(m, "m")?, to_u64(n, "n")?, to_u64(k, "k")?);
+        let (ld_out, ld_inner) = (to_i64(n, "n")?, to_i64(k, "k")?);
         let out_ty = if out_is_bf16 {
             sys::cudaDataType_t::CUDA_R_16BF
         } else {
             sys::cudaDataType_t::CUDA_R_32F
         };
+        let e4m3 = sys::cudaDataType_t::CUDA_R_8F_E4M3;
 
         let desc = own(
             lt::create_matmul_desc(
@@ -474,21 +476,11 @@ mod cublaslt_mxfp8 {
             lt::destroy_matmul_desc,
         )?;
         let a_layout = own(
-            lt::create_matrix_layout(
-                sys::cudaDataType_t::CUDA_R_8F_E4M3,
-                inner_k,
-                out_cols,
-                ld_inner,
-            ),
+            lt::create_matrix_layout(e4m3, inner_k, out_cols, ld_inner),
             lt::destroy_matrix_layout,
         )?;
         let b_layout = own(
-            lt::create_matrix_layout(
-                sys::cudaDataType_t::CUDA_R_8F_E4M3,
-                inner_k,
-                batch_rows,
-                ld_inner,
-            ),
+            lt::create_matrix_layout(e4m3, inner_k, batch_rows, ld_inner),
             lt::destroy_matrix_layout,
         )?;
         let d_layout = own(

@@ -309,14 +309,14 @@ fn assert_cuda_shape_matches_cpu(
     );
 
     // 2. BF16 input -> F32 output must match CPU BF16-input reference within 1e-4.
-    let host_x_bf16 = host_x.to_dtype(DType::BF16)?;
-    let device_x_bf16 = host_x_bf16.to_device(cuda)?;
+    let input_bf16_host = host_x.to_dtype(DType::BF16)?;
+    let input_bf16_cuda = input_bf16_host.to_device(cuda)?;
     let host_y_bf16_f32 = ref_linear
-        .forward_f32(&host_x_bf16)?
+        .forward_f32(&input_bf16_host)?
         .flatten_all()?
         .to_vec1::<f32>()?;
     let device_y_bf16_f32 = cuda_linear
-        .forward_f32(&device_x_bf16)?
+        .forward_f32(&input_bf16_cuda)?
         .to_device(cpu)?
         .flatten_all()?
         .to_vec1::<f32>()?;
@@ -331,25 +331,28 @@ fn assert_cuda_shape_matches_cpu(
     );
 
     // 3. BF16 input + BF16 bias -> native BF16 output (fused epilogue / decode).
-    let host_y_bf16 = ref_bf16_linear
-        .forward(&host_x_bf16)?
+    let expected_bf16_out = ref_bf16_linear
+        .forward(&input_bf16_host)?
         .to_dtype(DType::F32)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let cuda_bf16_tensor = cuda_bf16_linear.forward(&device_x_bf16)?;
+    let cuda_bf16_tensor = cuda_bf16_linear.forward(&input_bf16_cuda)?;
     assert_eq!(cuda_bf16_tensor.dtype(), DType::BF16);
     assert!(cuda_bf16_tensor.device().is_cuda());
-    let device_y_bf16 = cuda_bf16_tensor
+    let actual_bf16_out = cuda_bf16_tensor
         .to_dtype(DType::F32)?
         .to_device(cpu)?
         .flatten_all()?
         .to_vec1::<f32>()?;
-    let err_sq: f64 = host_y_bf16
+    let err_sq: f64 = expected_bf16_out
         .iter()
-        .zip(&device_y_bf16)
+        .zip(&actual_bf16_out)
         .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
         .sum();
-    let ref_sq: f64 = host_y_bf16.iter().map(|&a| f64::from(a).powi(2)).sum();
+    let ref_sq: f64 = expected_bf16_out
+        .iter()
+        .map(|&a| f64::from(a).powi(2))
+        .sum();
     let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
     assert!(
         rel_l2 < 1e-2,
