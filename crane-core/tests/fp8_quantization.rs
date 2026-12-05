@@ -399,6 +399,14 @@ fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
         let roundtrip_cpu = linear_gpu.to_device(&cpu)?;
         assert_eq!(roundtrip_cpu.weight(), linear_cpu.weight());
 
+        // GPU-native from_weight must match CPU from_weight bit-for-bit (F32 & BF16).
+        let gpu_direct = Mxfp8Linear::from_weight(&w_cpu.to_device(&cuda)?, None)?;
+        assert_eq!(gpu_direct.to_device(&cpu)?.weight(), linear_cpu.weight());
+        let w_bf16_cpu = w_cpu.to_dtype(DType::BF16)?;
+        let cpu_bf16 = Mxfp8Linear::from_weight(&w_bf16_cpu, None)?;
+        let gpu_bf16 = Mxfp8Linear::from_weight(&w_bf16_cpu.to_device(&cuda)?, None)?;
+        assert_eq!(gpu_bf16.to_device(&cpu)?.weight(), cpu_bf16.weight());
+
         let linear_bf16_bias_cpu =
             Mxfp8Linear::from_weight(&w_cpu, Some(b_cpu.to_dtype(DType::BF16)?))?;
         let linear_bf16_bias_gpu = linear_bf16_bias_cpu.to_device(&cuda)?;

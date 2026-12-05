@@ -904,3 +904,69 @@ pub fn linear(
         _ => Ok(out),
     }
 }
+
+/// Quantizes a 2D `[rows, cols]` CUDA weight tensor (`BF16`/`F32`/`F16`)
+/// directly in VRAM into `(data, swizzled_scales)` `U8` tensors without
+/// round-tripping through host memory.
+///
+/// # Errors
+///
+/// Returns an error if `weight` is not a 2D CUDA tensor, if `cols` is not a
+/// multiple of 32, or if allocation / kernel launch fails.
+pub fn quantize_weight(weight: &Tensor) -> Result<(Tensor, Tensor)> {
+    let (rows, cols) = weight.dims2()?;
+    if !cols.is_multiple_of(MXFP8_BLOCK_SIZE) {
+        bail!("mxfp8 CUDA weight cols ({cols}) must be a multiple of {MXFP8_BLOCK_SIZE}");
+    }
+    let k_blocks = cols / MXFP8_BLOCK_SIZE;
+    let scales_len = swizzled_scales_len(rows, k_blocks);
+    if rows == 0 || cols == 0 {
+        return Ok((
+            Tensor::zeros((rows, cols), DType::U8, weight.device())?,
+            Tensor::zeros(scales_len, DType::U8, weight.device())?,
+        ));
+    }
+
+    let num_elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA weight size overflow".into()))?;
+    let weight = match weight.dtype() {
+        DType::BF16 | DType::F32 => weight.contiguous()?,
+        _ => weight.to_dtype(DType::F32)?.contiguous()?,
+    };
+    let dev = weight.device().as_cuda_device()?.clone();
+    let stream = dev.cuda_stream();
+
+    let mut data_buf = unsafe { dev.alloc::<u8>(num_elems) }?;
+    let mut scales_buf = unsafe { dev.alloc::<u8>(scales_len) }?;
+    if !rows.is_multiple_of(128) || !k_blocks.is_multiple_of(4) {
+        stream.memset_zeros(&mut scales_buf).w()?;
+    }
+
+    if weight.dtype() == DType::BF16 {
+        launch_quantize_swizzled::<bf16>(
+            &dev,
+            "mxfp8_quantize_swizzled_bf16",
+            &weight,
+            &mut data_buf,
+            &mut scales_buf,
+            rows,
+            k_blocks,
+        )?;
+    } else {
+        launch_quantize_swizzled::<f32>(
+            &dev,
+            "mxfp8_quantize_swizzled_f32",
+            &weight,
+            &mut data_buf,
+            &mut scales_buf,
+            rows,
+            k_blocks,
+        )?;
+    }
+
+    Ok((
+        wrap_output(data_buf, dev.clone(), vec![rows, cols]),
+        wrap_output(scales_buf, dev, vec![scales_len]),
+    ))
+}

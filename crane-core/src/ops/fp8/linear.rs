@@ -133,6 +133,9 @@ impl Mxfp8Linear {
     /// Quantizes a 2D `[out_features, in_features]` weight tensor into MXFP8
     /// and stores it on `weight.device()`.
     ///
+    /// On CUDA, quantization and `128x4` scale swizzling run directly on the
+    /// GPU without copying weights back through host memory.
+    ///
     /// # Errors
     ///
     /// Returns an error if `weight` is not 2D, if `in_features` is not a
@@ -142,14 +145,54 @@ impl Mxfp8Linear {
         let device = weight.device().clone();
         let (rows, cols) = weight.dims2()?;
 
+        let bias = match bias {
+            Some(b) => {
+                let bias_length = b.dims1()?;
+                if bias_length != rows {
+                    bail!(
+                        "mxfp8 linear bias length ({bias_length}) does not match weight rows ({rows})"
+                    );
+                }
+                Some(b.to_device(&device)?)
+            },
+            None => None,
+        };
+
+        if device.is_cuda() {
+            #[cfg(feature = "cuda")]
+            {
+                let (data, scales) = super::cuda::quantize_weight(weight)?;
+                return Ok(Self {
+                    storage: Mxfp8Storage::Cuda { data, scales },
+                    rows,
+                    cols,
+                    bias,
+                    device,
+                });
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                bail!("CUDA MXFP8 quantization requires building crane-core with `--features cuda`")
+            }
+        }
+
+        if !device.is_cpu() {
+            bail!("Mxfp8Linear only supports CPU and CUDA devices, got {device:?}");
+        }
+
         let flat = weight
-            .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
 
         let quantized_weight = Mxfp8Matrix::from_f32(&flat, rows, cols)?;
-        Self::new(quantized_weight, bias, device)
+        Ok(Self {
+            storage: Mxfp8Storage::Cpu(Arc::new(quantized_weight)),
+            rows,
+            cols,
+            bias,
+            device,
+        })
     }
 
     /// Returns the host-resident [`Mxfp8Matrix`] when this layer lives on CPU,
