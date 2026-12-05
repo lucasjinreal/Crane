@@ -496,7 +496,7 @@ mod tests {
         let y3_flat = y3.flatten_all()?.to_vec1::<f32>()?;
         let expected_bits = expected.map(f32::to_bits);
         let (chunks, rem) = y3_flat.as_chunks::<3>();
-        assert!(rem.is_empty());
+        assert!(matches!(rem, []));
         for &chunk in chunks {
             assert_eq!(chunk.map(f32::to_bits), expected_bits);
         }

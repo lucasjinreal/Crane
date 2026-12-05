@@ -460,9 +460,9 @@ mod tests {
         let empty = Mxfp8Matrix::from_f32(&[], 0, 32)?;
         assert_eq!(empty.rows(), 0);
         assert_eq!(empty.cols(), 32);
-        assert!(empty.data().is_empty());
-        assert!(empty.scales().is_empty());
-        assert!(empty.to_f32().is_empty());
+        assert_eq!(empty.data(), &[]);
+        assert_eq!(empty.scales(), &[]);
+        assert!(matches!(empty.to_f32().as_slice(), []));
         Ok(())
     }
 
