@@ -246,7 +246,267 @@ fn greedy_isq_q4k() {
 #[test]
 #[ignore = "needs a local Qwen3.5 checkpoint (CRANE_QWEN35_DIR)"]
 fn greedy_isq_mxfp8() {
-    run_isq(QuantizationDType::Mxfp8, "isq-mxfp8");
+    #[cfg(feature = "cuda")]
+    let (device, dtype) = if cuda_is_available() {
+        (Device::new_cuda(0).unwrap(), DType::BF16)
+    } else {
+        device_and_dtype()
+    };
+    #[cfg(not(feature = "cuda"))]
+    let (device, dtype) = device_and_dtype();
+    let mut model = Model::new_with_options(
+        &model_dir(),
+        &device,
+        &dtype,
+        ModelFormat::Auto,
+        Some(QuantizationDType::Mxfp8),
+    )
+    .expect("load ISQ MXFP8 model");
+    run_greedy(&mut model, "isq-mxfp8");
+}
+
+struct E2eBenchResult {
+    load_secs: f64,
+    vram_delta_mib: Option<f64>,
+    vram_total_mib: Option<f64>,
+    prefill_tokens: usize,
+    prefill_ms: f64,
+    decode_tokens: usize,
+    decode_ms: f64,
+    prefill_logits: Vec<f32>,
+    generated_ids: Vec<u32>,
+    generated_text: String,
+}
+
+fn bench_qwen35_variant(
+    dir: &str,
+    device: &Device,
+    quant: Option<QuantizationDType>,
+    long_prompt: &str,
+    short_prompt: &str,
+    decode_steps: usize,
+) -> E2eBenchResult {
+    use std::time::Instant;
+
+    let _ = device.synchronize();
+    let mem_before = crane_core::device::query_gpu_memory(device);
+
+    let t_load = Instant::now();
+    let mut model = Model::new_with_options(dir, device, &DType::BF16, ModelFormat::Auto, quant)
+        .expect("load Qwen3.5 model");
+    let _ = device.synchronize();
+    let load_secs = t_load.elapsed().as_secs_f64();
+
+    let mem_after = crane_core::device::query_gpu_memory(device);
+    let vram_delta_mib = match (mem_before, mem_after) {
+        (Some((free_before, _)), Some((free_after, _))) => {
+            Some(free_before.saturating_sub(free_after) as f64 / (1024.0 * 1024.0))
+        },
+        _ => None,
+    };
+    let vram_total_mib = mem_after
+        .map(|(free_after, total)| total.saturating_sub(free_after) as f64 / (1024.0 * 1024.0));
+
+    let long_ids = model.prepare_inputs(long_prompt).expect("tokenize long");
+    let short_ids = model.prepare_inputs(short_prompt).expect("tokenize short");
+
+    // Warmup so cuBLASLt plans and PTX modules are cached before timing.
+    let _ = model.forward_step(&short_ids, 0).expect("warmup prefill");
+    let _ = model
+        .forward_step(&[short_ids[0]], short_ids.len())
+        .expect("warmup decode");
+    let _ = device.synchronize();
+
+    // 1. Timed prefill on the long prompt (~512-1024 tokens).
+    model.clear_kv_cache().expect("clear cache before prefill");
+    let _ = device.synchronize();
+    let t_prefill = Instant::now();
+    let logits = model
+        .forward_step(&long_ids, 0)
+        .expect("timed prefill forward_step");
+    let _ = device.synchronize();
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+    let prefill_logits = logits
+        .flatten_all()
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .to_device(&Device::Cpu)
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+
+    // 2. Timed incremental greedy decode (`decode_steps` single-token steps).
+    model.clear_kv_cache().expect("clear cache before decode");
+    let first_logits = model
+        .forward_step(&short_ids, 0)
+        .expect("short prompt prefill");
+    let mut next_tok = first_logits
+        .flatten_all()
+        .unwrap()
+        .argmax(0)
+        .unwrap()
+        .to_scalar::<u32>()
+        .unwrap();
+    let mut generated_ids = Vec::with_capacity(decode_steps);
+    generated_ids.push(next_tok);
+
+    let _ = device.synchronize();
+    let t_decode = Instant::now();
+    for step in 1..decode_steps {
+        let step_logits = model
+            .forward_step(&[next_tok], short_ids.len() + step - 1)
+            .expect("decode forward_step");
+        next_tok = step_logits
+            .flatten_all()
+            .unwrap()
+            .argmax(0)
+            .unwrap()
+            .to_scalar::<u32>()
+            .unwrap();
+        generated_ids.push(next_tok);
+    }
+    let _ = device.synchronize();
+    let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
+    let generated_text = model
+        .tokenizer
+        .tokenizer
+        .decode(&generated_ids, true)
+        .unwrap_or_default();
+
+    E2eBenchResult {
+        load_secs,
+        vram_delta_mib,
+        vram_total_mib,
+        prefill_tokens: long_ids.len(),
+        prefill_ms,
+        decode_tokens: decode_steps - 1,
+        decode_ms,
+        prefill_logits,
+        generated_ids,
+        generated_text,
+    }
+}
+
+/// End-to-end Qwen3.5 BF16 vs MXFP8 comparison on CUDA (VRAM, prefill tok/s,
+/// decode tok/s, last-position logit cosine similarity, and greedy outputs).
+#[test]
+#[ignore = "needs a local Qwen3.5 checkpoint (CRANE_QWEN35_DIR) and CUDA GPU"]
+fn mxfp8_vs_bf16_end_to_end() {
+    let dir = model_dir();
+    #[cfg(feature = "cuda")]
+    let device = Device::new_cuda(0).expect("CUDA device 0");
+    #[cfg(not(feature = "cuda"))]
+    let device = Device::Cpu;
+
+    let para = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets slowly behind the distant mountains, painting the sky in brilliant shades of orange and purple. ";
+    let long_prompt = format!(
+        "<|im_start|>user\nHere is some background reading:\n\n{}\n\nIn one short sentence, what color is the sky at sunset in the text above?<|im_end|>\n<|im_start|>assistant\n",
+        para.repeat(24)
+    );
+    let decode_steps = 64usize;
+
+    let bf16 = bench_qwen35_variant(&dir, &device, None, &long_prompt, PROMPT, decode_steps);
+    let mxfp8 = bench_qwen35_variant(
+        &dir,
+        &device,
+        Some(QuantizationDType::Mxfp8),
+        &long_prompt,
+        PROMPT,
+        decode_steps,
+    );
+
+    let dot: f64 = bf16
+        .prefill_logits
+        .iter()
+        .zip(&mxfp8.prefill_logits)
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    let na = bf16
+        .prefill_logits
+        .iter()
+        .map(|&a| f64::from(a).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let nb = mxfp8
+        .prefill_logits
+        .iter()
+        .map(|&b| f64::from(b).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let cosine = dot / (na * nb);
+
+    let top1 = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i)
+    };
+    let bf16_top1 = top1(&bf16.prefill_logits);
+    let mxfp8_top1 = top1(&mxfp8.prefill_logits);
+
+    let matching_prefix = bf16
+        .generated_ids
+        .iter()
+        .zip(&mxfp8.generated_ids)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let bf16_prefill_tps = bf16.prefill_tokens as f64 / (bf16.prefill_ms / 1000.0);
+    let mxfp8_prefill_tps = mxfp8.prefill_tokens as f64 / (mxfp8.prefill_ms / 1000.0);
+    let bf16_decode_tps = bf16.decode_tokens as f64 / (bf16.decode_ms / 1000.0);
+    let mxfp8_decode_tps = mxfp8.decode_tokens as f64 / (mxfp8.decode_ms / 1000.0);
+
+    println!("\n=== Qwen3.5 End-to-End: BF16 vs MXFP8 ({dir}) ===");
+    println!(
+        "Load time:  BF16={:.2}s   MXFP8={:.2}s",
+        bf16.load_secs, mxfp8.load_secs
+    );
+    if let (Some(b_mib), Some(m_mib)) = (bf16.vram_delta_mib, mxfp8.vram_delta_mib) {
+        println!(
+            "VRAM delta: BF16={:.2} GiB  MXFP8={:.2} GiB  ({:.1}% saved)",
+            b_mib / 1024.0,
+            m_mib / 1024.0,
+            (1.0 - m_mib / b_mib) * 100.0
+        );
+    }
+    if let (Some(b_tot), Some(m_tot)) = (bf16.vram_total_mib, mxfp8.vram_total_mib) {
+        println!(
+            "VRAM total: BF16={:.2} GiB  MXFP8={:.2} GiB",
+            b_tot / 1024.0,
+            m_tot / 1024.0
+        );
+    }
+    println!(
+        "Prefill ({} tok): BF16={:.1} ms ({:.1} tok/s)  MXFP8={:.1} ms ({:.1} tok/s)  ratio={:.2}x",
+        bf16.prefill_tokens,
+        bf16.prefill_ms,
+        bf16_prefill_tps,
+        mxfp8.prefill_ms,
+        mxfp8_prefill_tps,
+        mxfp8_prefill_tps / bf16_prefill_tps
+    );
+    println!(
+        "Decode  ({} tok): BF16={:.1} ms ({:.1} tok/s)  MXFP8={:.1} ms ({:.1} tok/s)  ratio={:.2}x",
+        bf16.decode_tokens,
+        bf16.decode_ms,
+        bf16_decode_tps,
+        mxfp8.decode_ms,
+        mxfp8_decode_tps,
+        mxfp8_decode_tps / bf16_decode_tps
+    );
+    println!(
+        "Accuracy:   prefill logit cosine={cosine:.6}  top1_match={} ({bf16_top1} vs {mxfp8_top1})  greedy_prefix_match={matching_prefix}/{decode_steps}",
+        bf16_top1 == mxfp8_top1
+    );
+    println!("[BF16]  {}", bf16.generated_text);
+    println!("[MXFP8] {}", mxfp8.generated_text);
+
+    assert!(
+        cosine.is_finite() && cosine > 0.98,
+        "MXFP8 prefill logits diverged too far from BF16 baseline (cosine={cosine:.6})"
+    );
 }
 
 #[test]
