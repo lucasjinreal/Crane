@@ -240,6 +240,42 @@ impl LinearLayer {
     }
 }
 
+/// In-situ quantization target accepted by `--quant` / `CRANE_ISQ`.
+///
+/// Covers both llama.cpp GGUF dtypes (`Ggml`) and Crane's native OCP MXFP8
+/// format (`Mxfp8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantizationDType {
+    Ggml(GgmlDType),
+    Mxfp8,
+}
+
+impl From<GgmlDType> for QuantizationDType {
+    fn from(dtype: GgmlDType) -> Self {
+        Self::Ggml(dtype)
+    }
+}
+
+/// Parse any in-situ quantization name accepted by `--quant` / `CRANE_ISQ`,
+/// including `mxfp8` / `fp8` and all GGUF dtypes from [`parse_ggml_dtype`].
+///
+/// # Errors
+///
+/// Returns an error if `name` is not a recognized quantization level.
+pub fn parse_quant_dtype(name: &str) -> Result<QuantizationDType> {
+    let normalized = name.trim().to_lowercase();
+    match normalized.as_str() {
+        "mxfp8" | "fp8" => Ok(QuantizationDType::Mxfp8),
+        _ => parse_ggml_dtype(name)
+            .map(QuantizationDType::Ggml)
+            .map_err(|_| {
+                candle_core::Error::Msg(format!(
+                    "unknown quantization level '{name}' (expected mxfp8, fp8, or one of q4_0, q4_1, q5_0, q5_1, q8_0, q2k, q3k, q4k, q5k, q6k)"
+                ))
+            }),
+    }
+}
+
 /// Parse a quantization level name as accepted by `--quant` / `CRANE_ISQ`
 /// (e.g. `q4_0`, `q8_0`, `q4k` / `q4_k`, case-insensitive).
 ///
@@ -298,6 +334,52 @@ pub fn quantize_linear(linear: Linear, dtype: GgmlDType) -> Result<LinearLayer> 
         Some(b) => LinearLayer::quantized_with_bias(qmm, b),
         None => LinearLayer::quantized(qmm),
     })
+}
+
+/// Quantize a loaded linear's weight in place using any [`QuantizationDType`]
+/// (GGUF `QMatMul` or native OCP `MXFP8`).
+///
+/// For `Mxfp8`, weights whose input dimension is not a multiple of
+/// [`crate::quantized::fp8::MXFP8_BLOCK_SIZE`] (32) are kept in full precision
+/// as [`LinearLayer::Standard`].
+///
+/// # Errors
+///
+/// Returns an error if the weight's dimensions cannot be read, if MXFP8 is
+/// requested on an unsupported device, or if quantization fails.
+pub fn quantize_linear_with(linear: Linear, quant: QuantizationDType) -> Result<LinearLayer> {
+    match quant {
+        QuantizationDType::Ggml(dt) => quantize_linear(linear, dt),
+        QuantizationDType::Mxfp8 => {
+            let weight = linear.weight();
+            let in_dim = weight.dim(candle_core::D::Minus1)?;
+            if !in_dim.is_multiple_of(crate::quantized::fp8::MXFP8_BLOCK_SIZE) {
+                return Ok(LinearLayer::Standard(linear));
+            }
+            let bias = linear.bias().cloned();
+            let fp8 = crate::ops::fp8::Mxfp8Linear::from_weight(weight, bias)?;
+            Ok(LinearLayer::Mxfp8(fp8))
+        },
+    }
+}
+
+/// Load a bias-free linear from `vb`, optionally quantizing it at load time
+/// using any [`QuantizationDType`] (GGUF or native `MXFP8`).
+///
+/// # Errors
+///
+/// Returns an error if the weight is missing from `vb` or if quantization fails.
+pub fn linear_layer_with(
+    in_dim: usize,
+    out_dim: usize,
+    vb: VarBuilder,
+    quant: Option<QuantizationDType>,
+) -> Result<LinearLayer> {
+    let linear = linear_no_bias(in_dim, out_dim, vb)?;
+    match quant {
+        None => Ok(LinearLayer::Standard(linear)),
+        Some(q) => quantize_linear_with(linear, q),
+    }
 }
 
 /// Load a bias-free linear from `vb`, optionally quantizing it at load time.
@@ -504,5 +586,34 @@ mod tests {
         assert_eq!(out.dtype(), DType::F32);
         let values = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!((values[0] - 360_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn parse_quant_dtype_accepts_mxfp8_and_ggml() {
+        assert_eq!(
+            parse_quant_dtype("mxfp8").unwrap(),
+            QuantizationDType::Mxfp8
+        );
+        assert_eq!(parse_quant_dtype("FP8").unwrap(), QuantizationDType::Mxfp8);
+        assert_eq!(
+            parse_quant_dtype("q4_k").unwrap(),
+            QuantizationDType::Ggml(GgmlDType::Q4K)
+        );
+        assert!(parse_quant_dtype("not_a_quant").is_err());
+    }
+
+    #[test]
+    fn quantize_linear_with_mxfp8_and_non_multiple_fallback() {
+        let dev = Device::Cpu;
+        // Input dim 64 (multiple of 32) becomes LinearLayer::Mxfp8.
+        let w = Tensor::ones((8, 64), DType::F32, &dev).unwrap();
+        let layer = quantize_linear_with(Linear::new(w, None), QuantizationDType::Mxfp8).unwrap();
+        assert!(matches!(layer, LinearLayer::Mxfp8(_)));
+
+        // Odd input dim 20 (not a multiple of 32) stays LinearLayer::Standard.
+        let w_odd = Tensor::ones((8, 20), DType::F32, &dev).unwrap();
+        let layer_odd =
+            quantize_linear_with(Linear::new(w_odd, None), QuantizationDType::Mxfp8).unwrap();
+        assert!(matches!(layer_odd, LinearLayer::Standard(_)));
     }
 }

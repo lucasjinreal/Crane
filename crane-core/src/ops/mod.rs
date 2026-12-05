@@ -39,7 +39,7 @@ pub mod rocm;
 
 pub use fused_ops::*;
 pub use gdn::*;
-pub use linear::LinearLayer;
+pub use linear::{LinearLayer, QuantizationDType};
 
 #[cfg(feature = "cuda")]
 pub mod cuda_graph;

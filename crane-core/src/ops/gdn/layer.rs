@@ -3,7 +3,6 @@
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use candle_core::DType;
-use candle_core::quantized::GgmlDType;
 use candle_core::{Module, Result, Tensor};
 use candle_nn::VarBuilder;
 
@@ -13,7 +12,7 @@ use super::config::{GdnConfig, GdnDims, VHeadOrder};
 use super::conv::causal_conv1d_ckpt;
 use super::norm::RmsNormGated;
 use super::projection::{GdnInputProjection, GdnInputProjectionKind};
-use crate::ops::linear::{LinearLayer, linear_layer};
+use crate::ops::linear::{LinearLayer, QuantizationDType, linear_layer_with};
 
 /// The fused multi-token stages for this build's GPU backend (same API on both).
 #[cfg(feature = "cuda")]
@@ -96,7 +95,7 @@ impl GatedDeltaNet {
         vb: &VarBuilder,
         cfg: &dyn GdnConfig,
         projection_kind: GdnInputProjectionKind,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         let dims = GdnDims::new(cfg);
         let vb_la = vb.pp("linear_attn");
@@ -113,7 +112,7 @@ impl GatedDeltaNet {
             cfg.output_gate_activation()?,
             &vb_la.pp("norm"),
         )?;
-        let out_proj = linear_layer(
+        let out_proj = linear_layer_with(
             dims.value_dim,
             dims.hidden_size,
             vb_la.pp("out_proj"),

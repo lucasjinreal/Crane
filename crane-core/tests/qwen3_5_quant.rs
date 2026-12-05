@@ -31,6 +31,7 @@ use crane_core::cuda_is_available;
 use crane_core::generation::GenerationConfig;
 use crane_core::generation::based::ModelForCausalLM;
 use crane_core::models::qwen3_5::{Model, ModelFormat};
+use crane_core::ops::QuantizationDType;
 use crane_core::{DType, Device, GgmlDType, metal_is_available};
 
 const PROMPT: &str = "<|im_start|>user\nBriefly explain what a crane (the bird) looks like.<|im_end|>\n<|im_start|>assistant\n";
@@ -217,7 +218,7 @@ fn long_prompt_logit_cosine() {
     println!("gguf top5: {:?}", top(&gguf_v, 5));
 }
 
-fn run_isq(quant: GgmlDType, label: &str) -> Vec<u32> {
+fn run_isq(quant: QuantizationDType, label: &str) -> Vec<u32> {
     let (device, dtype) = device_and_dtype();
     let mut model = Model::new_with_options(
         &model_dir(),
@@ -233,13 +234,19 @@ fn run_isq(quant: GgmlDType, label: &str) -> Vec<u32> {
 #[test]
 #[ignore = "needs a local Qwen3.5 checkpoint (CRANE_QWEN35_DIR)"]
 fn greedy_isq_q8_0() {
-    run_isq(GgmlDType::Q8_0, "isq-q8_0");
+    run_isq(QuantizationDType::Ggml(GgmlDType::Q8_0), "isq-q8_0");
 }
 
 #[test]
 #[ignore = "needs a local Qwen3.5 checkpoint (CRANE_QWEN35_DIR)"]
 fn greedy_isq_q4k() {
-    run_isq(GgmlDType::Q4K, "isq-q4k");
+    run_isq(QuantizationDType::Ggml(GgmlDType::Q4K), "isq-q4k");
+}
+
+#[test]
+#[ignore = "needs a local Qwen3.5 checkpoint (CRANE_QWEN35_DIR)"]
+fn greedy_isq_mxfp8() {
+    run_isq(QuantizationDType::Mxfp8, "isq-mxfp8");
 }
 
 #[test]
