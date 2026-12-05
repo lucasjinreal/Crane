@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Result, Tensor, bail};
 
-use super::{MXFP8_BLOCK_SIZE, Mxfp8Matrix};
+use crate::quantized::fp8::{MXFP8_BLOCK_SIZE, Mxfp8Matrix};
 
 #[derive(Debug, Clone)]
 enum Mxfp8Storage {
@@ -242,10 +242,18 @@ impl Mxfp8Linear {
                 let out_vals = x_q.matmul_t(weight)?;
                 Tensor::from_vec(out_vals, out_dims, &self.device)?
             },
-            Mxfp8Storage::Cuda { .. } => {
-                // Native CUDA MXFP8 quantization + GEMM kernel hooks in here;
-                // never silently fall back to CPU execution.
-                bail!("CUDA MXFP8 kernel execution is not yet wired up")
+            Mxfp8Storage::Cuda { data, scales } => {
+                #[cfg(feature = "cuda")]
+                {
+                    super::cuda::linear_f32(xs, data, scales, self.rows, self.cols)?
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (data, scales);
+                    bail!(
+                        "CUDA MXFP8 execution requires building crane-core with `--features cuda`"
+                    )
+                }
             },
         };
 

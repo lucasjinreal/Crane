@@ -89,7 +89,7 @@ pub enum LinearLayer {
     /// see [`crate::quantized::iquant::IQuantLinear`]).
     IQuant(crate::quantized::iquant::IQuantLinear),
     /// OCP Microscaling FP8 (`MXFP8`, E4M3 + E8M0 block-scaled) linear layer.
-    Mxfp8(crate::quantized::fp8::Mxfp8Linear),
+    Mxfp8(crate::ops::fp8::Mxfp8Linear),
 }
 
 impl LinearLayer {
