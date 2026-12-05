@@ -175,7 +175,8 @@ fn launch_quantize_swizzled<InT: CudaDType + DeviceRepr>(
             shared_mem_bytes: 0,
         })
     }
-    .w()
+    .w()?;
+    Ok(())
 }
 
 fn quantize_into_scratch(
@@ -274,7 +275,8 @@ fn launch_matmul_t_swizzled<OutT: CudaDType + DeviceRepr>(
             shared_mem_bytes: 0,
         })
     }
-    .w()
+    .w()?;
+    Ok(())
 }
 
 #[cfg(has_cublaslt_mxfp8)]
