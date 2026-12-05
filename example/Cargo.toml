@@ -98,6 +98,10 @@ name = "qwen4_exp_simple"
 path = "src/qwen4_exp_simple.rs"
 
 [[bin]]
+name = "inkling2_simple"
+path = "src/inkling2_simple.rs"
+
+[[bin]]
 name = "voxtral_tts_simple"
 path = "src/voxtral_tts_simple.rs"
 

@@ -194,6 +194,52 @@ mod sycl_impl {
             top_k: i32,
             norm_topk: i32,
         ) -> i32;
+        fn crane_topk_sigmoid_sycl(
+            queue: *mut c_void,
+            logits: *const f32,
+            bias: *const f32,
+            out_ids: *mut u32,
+            out_weights: *mut f32,
+            n_tokens: i32,
+            n_experts: i32,
+            top_k: i32,
+            scale: f32,
+        ) -> i32;
+    }
+
+    /// See [`super::sigmoid_topk_routing`]; validated by the caller.
+    pub fn sigmoid_topk_routing(
+        logits: &Tensor,
+        bias: Option<&Tensor>,
+        top_k: usize,
+        scale: f64,
+    ) -> Result<(Tensor, Tensor)> {
+        use crate::ops::sycl_util::{Output, check, int, ptr, queue};
+
+        let logits = logits.contiguous()?;
+        let bias = bias
+            .map(|b| b.to_dtype(DType::F32)?.flatten_all()?.contiguous())
+            .transpose()?;
+        let (n_tokens, n_experts) = logits.dims2()?;
+        let ids = Output::new(&logits, (n_tokens, top_k), DType::U32)?;
+        let weights = Output::new(&logits, (n_tokens, top_k), DType::F32)?;
+        let status = unsafe {
+            crane_topk_sigmoid_sycl(
+                queue(&logits)?,
+                ptr(&logits)?.cast::<f32>(),
+                bias.as_ref().map_or(Ok(std::ptr::null()), |b| {
+                    ptr(b).map(<*const c_void>::cast::<f32>)
+                })?,
+                ids.ptr().cast::<u32>(),
+                weights.ptr().cast::<f32>(),
+                int(n_tokens)?,
+                int(n_experts)?,
+                int(top_k)?,
+                scale as f32,
+            )
+        };
+        check("sigmoid_topk_routing", status)?;
+        Ok((ids.into_tensor(&logits)?, weights.into_tensor(&logits)?))
     }
 
     /// See [`super::topk_moe_routing`]. `logits` must already be validated
@@ -246,6 +292,61 @@ mod sycl_impl {
         };
         Ok((wrap(ids, DType::U32), wrap(weights, DType::F32)))
     }
+}
+
+/// Sigmoid top-K `MoE` routing (DeepSeek-V3 style, Inkling 2): scores are
+/// `sigmoid(logits)`; the top `top_k` experts of `scores + bias` are chosen
+/// (`bias`, `F32 [experts]`, shifts the selection only; equal values prefer
+/// the lower expert id); their unbiased scores are normalized to sum to 1
+/// and multiplied by `scale`.
+///
+/// `logits` is `(num_tokens, num_experts)`, `F32`. Returns `(topk_ids,
+/// topk_weights)`, both `(num_tokens, top_k)`: `U32` and `F32`.
+///
+/// # Errors
+///
+/// Returns an error if `logits` is not a 2D `F32` tensor, `top_k` is zero or
+/// exceeds the expert count, `bias` has the wrong length, or a tensor op
+/// fails.
+pub fn sigmoid_topk_routing(
+    logits: &Tensor,
+    bias: Option<&Tensor>,
+    top_k: usize,
+    scale: f64,
+) -> Result<(Tensor, Tensor)> {
+    let (_, experts) = logits.dims2()?;
+    if logits.dtype() != DType::F32 {
+        candle_core::bail!(
+            "sigmoid_topk_routing expects F32 logits, got {:?}",
+            logits.dtype()
+        )
+    }
+    if let Some(bias) = bias
+        && bias.elem_count() != experts
+    {
+        candle_core::bail!(
+            "selection bias has {} entries for {experts} experts",
+            bias.elem_count()
+        )
+    }
+    if top_k == 0 || top_k > experts {
+        candle_core::bail!("sigmoid_topk_routing: top_k {top_k} must be in 1..={experts}");
+    }
+    #[cfg(feature = "sycl")]
+    if logits.device().is_sycl() && experts <= MAX_FUSED_EXPERTS {
+        return sycl_impl::sigmoid_topk_routing(logits, bias, top_k, scale);
+    }
+    let scores = candle_nn::ops::sigmoid(logits)?;
+    let selection = match bias {
+        Some(bias) => scores.broadcast_add(&bias.reshape((1, experts))?)?,
+        None => scores.clone(),
+    };
+    let topk_ids = super::topk_indices_rows(&selection.contiguous()?, top_k)?;
+    let topk_scores = scores.contiguous()?.gather(&topk_ids, D::Minus1)?;
+    // llama.cpp's `expert_weights_norm_eps` for Inkling 2.
+    let sum = (topk_scores.sum_keepdim(D::Minus1)? + 1e-20)?;
+    let topk_weights = (topk_scores.broadcast_div(&sum)? * scale)?;
+    Ok((topk_ids, topk_weights))
 }
 
 /// CPU fallback, and the GPU fallback for expert counts above
@@ -436,6 +537,63 @@ mod tests {
     use candle_core::Device;
 
     use super::*;
+
+    /// Sigmoid routing, worked by hand: the bias moves expert 3 into the
+    /// top 2 of token 0 but its weight uses the unbiased score; token 1's
+    /// tie (equal biased scores) goes to the lower expert id.
+    #[test]
+    fn sigmoid_routing_biases_selection_only() {
+        let logits = Tensor::new(
+            &[[2.0f32, 1.0, 0.0, 0.5], [0.0, 1.0, 1.0, -3.0]],
+            &Device::Cpu,
+        )
+        .unwrap();
+        let bias = Tensor::new(&[0.0f32, 0.0, 0.0, 0.3], &Device::Cpu).unwrap();
+        let (ids, weights) = sigmoid_topk_routing(&logits, Some(&bias), 2, 8.0).unwrap();
+        let ids = ids.to_vec2::<u32>().unwrap();
+        let weights = weights.to_vec2::<f32>().unwrap();
+        let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+        // sigmoid: [0.881, 0.731, 0.5, 0.622]; + bias: expert 3 -> 0.922.
+        assert_eq!(ids[0], [3, 0]);
+        let norm = sig(0.5) + sig(2.0);
+        assert!((weights[0][0] - 8.0 * sig(0.5) / norm).abs() < 1e-5);
+        assert!((weights[0][1] - 8.0 * sig(2.0) / norm).abs() < 1e-5);
+        // Experts 1 and 2 tie; the lower id comes first.
+        assert_eq!(ids[1], [1, 2]);
+        assert!((weights[1][0] - 4.0).abs() < 1e-5);
+        assert!((weights[1][1] - 4.0).abs() < 1e-5);
+    }
+
+    /// The SYCL sigmoid router against the CPU chain: 128 experts (Inkling 2's
+    /// count), top-8, scale 8, with and without a selection bias.
+    #[cfg(feature = "sycl")]
+    #[test]
+    fn sycl_sigmoid_routing_matches_cpu() {
+        if !candle_core::utils::sycl_is_available() {
+            return;
+        }
+        let gpu = Device::new_sycl(0).unwrap();
+        let logits = Tensor::randn(0f32, 2.0, (7, 128), &Device::Cpu).unwrap();
+        let bias = Tensor::randn(0f32, 0.3, 128, &Device::Cpu).unwrap();
+        for bias in [None, Some(&bias)] {
+            let (want_ids, want_w) = sigmoid_topk_routing(&logits, bias, 8, 8.0).unwrap();
+            let gpu_bias = bias.map(|b| b.to_device(&gpu).unwrap());
+            let (ids, w) =
+                sigmoid_topk_routing(&logits.to_device(&gpu).unwrap(), gpu_bias.as_ref(), 8, 8.0)
+                    .unwrap();
+            assert_eq!(
+                ids.to_vec2::<u32>().unwrap(),
+                want_ids.to_vec2::<u32>().unwrap()
+            );
+            let (w, want_w) = (
+                w.to_vec2::<f32>().unwrap(),
+                want_w.to_vec2::<f32>().unwrap(),
+            );
+            for (a, b) in w.iter().flatten().zip(want_w.iter().flatten()) {
+                assert!((a - b).abs() < 1e-5, "{a} != {b}");
+            }
+        }
+    }
 
     /// Fused routing (here, the portable CPU path) must select the same
     /// experts and weights as computing softmax/top-k by hand.

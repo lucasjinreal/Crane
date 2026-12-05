@@ -32,6 +32,7 @@ pub mod qwen4_exp;
 // pub mod qwen3_vl;
 pub mod gemma4;
 pub mod hunyuan_dense;
+pub mod inkling2;
 pub mod kugelaudio;
 pub mod minicpm5;
 pub mod minicpm_v;

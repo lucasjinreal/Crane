@@ -124,6 +124,7 @@ fn main() {
             "kernels/sycl/qsa_mask.cpp",
             "kernels/sycl/topk.cpp",
             "kernels/sycl/dspark.cpp",
+            "kernels/sycl/inkling.cpp",
         ];
         let lib = out_dir.join("libcrane_gdn_sycl.so");
 

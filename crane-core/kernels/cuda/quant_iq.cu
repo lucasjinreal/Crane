@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // llama.cpp i-quant weight kernels for CUDA: IQ4_NL, IQ4_XS, IQ2_S, IQ3_XXS,
-// IQ3_S and Q2_0, plus the k-quants Q4_K, Q5_K and Q6_K for packed MoE experts
+// IQ3_S, Q2_0 and NVFP4, plus the k-quants Q4_K, Q5_K and Q6_K for packed MoE experts
 // -- the counterpart of `kernels/metal/quant_iq.metal` and
 // `kernels/sycl/quant_iq.cpp` (block layouts: `crane-core/src/quantized/
 // iquant.rs`). The codebooks come from `kernels/sycl/iq_grids.h`, so every
@@ -40,11 +40,11 @@ using namespace crane_iq;
 
 enum {
     IQ4_NL = 0, IQ4_XS = 1, IQ2_S = 2, IQ3_XXS = 3, IQ3_S = 4, Q2_0 = 5,
-    Q4_K = 6, Q5_K = 7, Q6_K = 8,
+    Q4_K = 6, Q5_K = 7, Q6_K = 8, NVFP4 = 9, Q8_0 = 10,
 };
 
 template <int TY> __device__ __forceinline__ int block_values() {
-    return TY == IQ4_NL ? 32 : TY == Q2_0 ? 64 : QK_K;
+    return (TY == IQ4_NL || TY == Q8_0) ? 32 : (TY == Q2_0 || TY == NVFP4) ? 64 : QK_K;
 }
 template <int TY> __device__ __forceinline__ int block_bytes() {
     switch (TY) {
@@ -56,6 +56,8 @@ template <int TY> __device__ __forceinline__ int block_bytes() {
     case Q4_K: return 2 + 2 + 12 + QK_K / 2;
     case Q5_K: return 2 + 2 + 12 + QK_K / 8 + QK_K / 2;
     case Q6_K: return QK_K / 2 + QK_K / 4 + QK_K / 16 + 2;
+    case NVFP4: return 4 + 64 / 2;
+    case Q8_0: return 2 + 32;
     default: return 2 + 64 / 4;  // Q2_0
     }
 }
@@ -69,6 +71,24 @@ __device__ const float kvalues_iq4nl[16] = {
 __device__ __forceinline__ float load_half(const uint8_t * p) {
     const uint16_t bits = uint16_t(p[0]) | (uint16_t(p[1]) << 8);
     return __half2float(*reinterpret_cast<const half *>(&bits));
+}
+
+// ggml `kvalues_mxfp4`: E2M1 values, doubled (the scale decode halves them).
+__device__ const float kvalues_fp4[16] = {
+    0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+};
+
+// ggml `ggml_ue4m3_to_fp32`; the power of two is built from its exponent
+// bits, which equals `ldexpf` exactly.
+__device__ __forceinline__ float ue4m3(uint8_t x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.f;
+    }
+    const int exp = (x >> 3) & 0xF;
+    const float man = float(x & 0x7);
+    const float raw = exp == 0 ? man * __int_as_float((127 - 9) << 23)
+                               : (1.f + man / 8.f) * __int_as_float((exp - 7 + 127) << 23);
+    return raw * 0.5f;
 }
 
 __device__ __forceinline__ float grid_byte(uint64_t entry, int j) {
@@ -92,6 +112,27 @@ template <int TY> __device__ __forceinline__ void decode32(const uint8_t * row, 
         for (int j = 0; j < 16; ++j) {
             w[j] = d * kvalues_iq4nl[blk[2 + j] & 0xf];
             w[j + 16] = d * kvalues_iq4nl[blk[2 + j] >> 4];
+        }
+    } else if (TY == Q8_0) {
+        const uint8_t * blk = row + size_t(c) * block_bytes<TY>();
+        const float d = load_half(blk);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            w[j] = float(int8_t(blk[2 + j])) * d;
+        }
+    } else if (TY == NVFP4) {
+        // Chunk c is half h of block c / 2: sub-blocks 2h and 2h + 1.
+        const uint8_t * blk = row + size_t(c / 2) * block_bytes<TY>();
+        const int h = c % 2;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const float d = ue4m3(blk[2 * h + t]);
+            const uint8_t * q = blk + 4 + 16 * h + 8 * t;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w[16 * t + j] = kvalues_fp4[q[j] & 0xf] * d;
+                w[16 * t + 8 + j] = kvalues_fp4[q[j] >> 4] * d;
+            }
         }
     } else if (TY == Q2_0) {
         const uint8_t * blk = row + size_t(c / 2) * block_bytes<TY>();
@@ -226,10 +267,13 @@ __device__ __forceinline__ void store_out(__nv_bfloat16 * p, float v) { *p = __f
 // (`has_ids == 0`). Grid (pairs, ceil(out_rows / ROWS_PER_BLOCK)),
 // ROWS_PER_BLOCK * 32 threads: pairs go on x, the only grid dimension that
 // may pass 65535.
+// With `has_scales`, expert `e`'s output is multiplied by `scales[e]` (f32):
+// the second-level scale of NVFP4 checkpoints.
 template <int TY, typename T>
 __device__ __forceinline__ void iq_matvec_impl(
     const uint8_t * packed, const uint32_t * ids, const float * input, T * output,
-    uint64_t expert_stride, int x_div, int out_rows, int cols, int has_ids) {
+    uint64_t expert_stride, int x_div, int out_rows, int cols, int has_ids,
+    const float * scales, int has_scales) {
     const int pair = blockIdx.x;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -256,6 +300,9 @@ __device__ __forceinline__ void iq_matvec_impl(
     for (int offset = 16; offset > 0; offset >>= 1) {
         acc += __shfl_down_sync(0xffffffffu, acc, offset);
     }
+    if (has_scales) {
+        acc *= scales[expert];
+    }
     if (lane == 0) {
         store_out(output + size_t(pair) * out_rows + row, acc);
     }
@@ -266,10 +313,12 @@ __device__ __forceinline__ void iq_matvec_impl(
 // ids. One thread per 32-value chunk; grid (n_mats * n_rows, ceil(cols / 32 /
 // 256)), 256 threads: rows go on x, the only grid dimension that may pass
 // 65535 (32 experts of 2048 rows already do).
+// With `has_scales`, values are multiplied by `scales[e]` before the
+// conversion to `T`, so f16 output stays in range.
 template <int TY, typename T>
 __device__ __forceinline__ void iq_dequant_impl(
     const uint8_t * packed, const uint32_t * ids, T * output, uint64_t expert_stride,
-    int n_mats, int n_rows, int cols, int has_ids) {
+    int n_mats, int n_rows, int cols, int has_ids, const float * scales, int has_scales) {
     const int c = blockIdx.y * blockDim.x + threadIdx.x;
     const size_t mat_row = blockIdx.x;
     if (c >= cols / 32 || mat_row >= size_t(n_mats) * size_t(n_rows)) {
@@ -280,6 +329,13 @@ __device__ __forceinline__ void iq_dequant_impl(
     const size_t expert = has_ids ? size_t(ids[m]) : 0;
     float w[32];
     decode32<TY>(packed + expert * expert_stride + row * row_bytes<TY>(cols), c, w);
+    if (has_scales) {
+        const float s = scales[expert];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            w[j] *= s;
+        }
+    }
     T * out = output + mat_row * size_t(cols) + 32 * size_t(c);
 #pragma unroll
     for (int j = 0; j < 32; ++j) {
@@ -290,15 +346,17 @@ __device__ __forceinline__ void iq_dequant_impl(
 #define IQ_KERNELS(TY, NAME, T, TNAME)                                                       \
     extern "C" __global__ void matvec_##NAME##_##TNAME(                                      \
         const uint8_t * packed, const uint32_t * ids, const float * input, T * output,       \
-        uint64_t expert_stride, int x_div, int out_rows, int cols, int has_ids) {            \
+        uint64_t expert_stride, int x_div, int out_rows, int cols, int has_ids,              \
+        const float * scales, int has_scales) {                                              \
         iq_matvec_impl<TY, T>(packed, ids, input, output, expert_stride, x_div, out_rows,    \
-                              cols, has_ids);                                                \
+                              cols, has_ids, scales, has_scales);                            \
     }                                                                                        \
     extern "C" __global__ void dequant_##NAME##_##TNAME(                                     \
         const uint8_t * packed, const uint32_t * ids, T * output, uint64_t expert_stride,    \
-        int n_mats, int n_rows, int cols, int has_ids) {                                     \
+        int n_mats, int n_rows, int cols, int has_ids, const float * scales,                 \
+        int has_scales) {                                                                    \
         iq_dequant_impl<TY, T>(packed, ids, output, expert_stride, n_mats, n_rows, cols,     \
-                               has_ids);                                                     \
+                               has_ids, scales, has_scales);                                 \
     }
 
 #define IQ_ALL_TYPES(T, TNAME)               \
@@ -310,7 +368,9 @@ __device__ __forceinline__ void iq_dequant_impl(
     IQ_KERNELS(Q2_0, q2_0, T, TNAME)         \
     IQ_KERNELS(Q4_K, q4_k, T, TNAME)         \
     IQ_KERNELS(Q5_K, q5_k, T, TNAME)         \
-    IQ_KERNELS(Q6_K, q6_k, T, TNAME)
+    IQ_KERNELS(Q6_K, q6_k, T, TNAME)         \
+    IQ_KERNELS(NVFP4, nvfp4, T, TNAME)       \
+    IQ_KERNELS(Q8_0, q8_0, T, TNAME)
 
 IQ_ALL_TYPES(float, f32)
 IQ_ALL_TYPES(half, f16)

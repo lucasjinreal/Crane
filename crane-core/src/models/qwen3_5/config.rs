@@ -214,6 +214,8 @@ impl TextConfig {
             // is always true here); the shared expert is gated separately.
             norm_topk_prob: true,
             decoder_sparse_step: None,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         })
     }
 
