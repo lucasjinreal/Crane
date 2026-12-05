@@ -369,6 +369,7 @@ mod tests {
             LinearLayer::Quantized(_) => panic!("dense table must not become quantized"),
             LinearLayer::Ternary(_) => panic!("dense table must not become ternary"),
             LinearLayer::IQuant(_) => panic!("dense table must not become i-quant"),
+            LinearLayer::Mxfp8(_) => panic!("dense table must not become mxfp8"),
         }
         Ok(())
     }
@@ -387,6 +388,7 @@ mod tests {
             LinearLayer::Quantized(_) => panic!("dense table must not become quantized"),
             LinearLayer::Ternary(_) => panic!("dense table must not become ternary"),
             LinearLayer::IQuant(_) => panic!("dense table must not become i-quant"),
+            LinearLayer::Mxfp8(_) => panic!("dense table must not become mxfp8"),
         }
         Ok(())
     }
