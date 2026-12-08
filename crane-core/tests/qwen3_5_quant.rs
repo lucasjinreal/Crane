@@ -265,68 +265,65 @@ fn greedy_isq_mxfp8() {
     run_greedy(&mut model, "isq-mxfp8");
 }
 
+struct PrefillRunStats {
+    tokens: usize,
+    avg_ms: f64,
+    peak_vram_delta_mib: Option<f64>,
+    peak_vram_total_mib: Option<f64>,
+    logits: Vec<f32>,
+}
+
 struct E2eBenchResult {
     load_secs: f64,
-    vram_delta_mib: Option<f64>,
-    vram_total_mib: Option<f64>,
-    prefill_tokens: usize,
-    prefill_ms: f64,
+    load_vram_delta_mib: Option<f64>,
+    load_vram_total_mib: Option<f64>,
+    prefill_short: PrefillRunStats,
+    prefill_long: PrefillRunStats,
     decode_tokens: usize,
     decode_ms: f64,
-    prefill_logits: Vec<f32>,
+    /// Per-layer flattened F32 hidden states `[S * H]` on `prefill_short`.
+    layer_hidden_states: Vec<Vec<f32>>,
     generated_ids: Vec<u32>,
     generated_text: String,
 }
 
-fn bench_qwen35_variant(
-    dir: &str,
+fn measure_prefill_pass(
+    model: &mut Model,
     device: &Device,
-    quant: Option<QuantizationDType>,
-    long_prompt: &str,
-    short_prompt: &str,
-    decode_steps: usize,
-) -> E2eBenchResult {
+    ids: &[u32],
+    free_before_load: Option<u64>,
+    iters: usize,
+) -> PrefillRunStats {
     use std::time::Instant;
 
-    let _ = device.synchronize();
-    let mem_before = crane_core::device::query_gpu_memory(device);
-
-    let t_load = Instant::now();
-    let mut model = Model::new_with_options(dir, device, &DType::BF16, ModelFormat::Auto, quant)
-        .expect("load Qwen3.5 model");
-    let _ = device.synchronize();
-    let load_secs = t_load.elapsed().as_secs_f64();
-
-    let mem_after = crane_core::device::query_gpu_memory(device);
-    let vram_delta_mib = match (mem_before, mem_after) {
-        (Some((free_before, _)), Some((free_after, _))) => {
-            Some(free_before.saturating_sub(free_after) as f64 / (1024.0 * 1024.0))
-        },
-        _ => None,
-    };
-    let vram_total_mib = mem_after
-        .map(|(free_after, total)| total.saturating_sub(free_after) as f64 / (1024.0 * 1024.0));
-
-    let long_ids = model.prepare_inputs(long_prompt).expect("tokenize long");
-    let short_ids = model.prepare_inputs(short_prompt).expect("tokenize short");
-
-    // Warmup so cuBLASLt plans and PTX modules are cached before timing.
-    let _ = model.forward_step(&short_ids, 0).expect("warmup prefill");
-    let _ = model
-        .forward_step(&[short_ids[0]], short_ids.len())
-        .expect("warmup decode");
+    // Warm up this exact sequence length so cuBLASLt plans are cached.
+    model.clear_kv_cache().expect("clear cache before warmup");
+    let _ = model.forward_step(ids, 0).expect("warmup prefill");
     let _ = device.synchronize();
 
-    // 1. Timed prefill on the long prompt (~512-1024 tokens).
-    model.clear_kv_cache().expect("clear cache before prefill");
-    let _ = device.synchronize();
-    let t_prefill = Instant::now();
-    let logits = model
-        .forward_step(&long_ids, 0)
-        .expect("timed prefill forward_step");
-    let _ = device.synchronize();
-    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-    let prefill_logits = logits
+    let mut total_ms = 0.0f64;
+    let mut min_free: Option<u64> = None;
+    let mut total_bytes: Option<u64> = None;
+    let mut last_logits = None;
+
+    for _ in 0..iters {
+        model.clear_kv_cache().expect("clear cache before prefill");
+        let _ = device.synchronize();
+        let t0 = Instant::now();
+        let logits = model
+            .forward_step(ids, 0)
+            .expect("timed prefill forward_step");
+        let _ = device.synchronize();
+        total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some((free_now, tot)) = crane_core::device::query_gpu_memory(device) {
+            min_free = Some(min_free.map_or(free_now, |cur| cur.min(free_now)));
+            total_bytes = Some(tot);
+        }
+        last_logits = Some(logits);
+    }
+
+    let logits = last_logits
+        .expect("iters > 0")
         .flatten_all()
         .unwrap()
         .to_dtype(DType::F32)
@@ -336,11 +333,96 @@ fn bench_qwen35_variant(
         .to_vec1::<f32>()
         .unwrap();
 
-    // 2. Timed incremental greedy decode (`decode_steps` single-token steps).
+    let peak_vram_delta_mib = match (free_before_load, min_free) {
+        (Some(base), Some(lowest)) => Some(base.saturating_sub(lowest) as f64 / (1024.0 * 1024.0)),
+        _ => None,
+    };
+    let peak_vram_total_mib = match (min_free, total_bytes) {
+        (Some(lowest), Some(tot)) => Some(tot.saturating_sub(lowest) as f64 / (1024.0 * 1024.0)),
+        _ => None,
+    };
+
+    PrefillRunStats {
+        tokens: ids.len(),
+        avg_ms: total_ms / iters as f64,
+        peak_vram_delta_mib,
+        peak_vram_total_mib,
+        logits,
+    }
+}
+
+fn bench_qwen35_variant(
+    dir: &str,
+    device: &Device,
+    quant: Option<QuantizationDType>,
+    short_prefill_prompt: &str,
+    long_prefill_prompt: &str,
+    decode_prompt: &str,
+    decode_steps: usize,
+) -> E2eBenchResult {
+    use std::time::Instant;
+
+    let _ = device.synchronize();
+    let mem_before = crane_core::device::query_gpu_memory(device);
+    let free_before_load = mem_before.map(|(free, _)| free);
+
+    let t_load = Instant::now();
+    let mut model = Model::new_with_options(dir, device, &DType::BF16, ModelFormat::Auto, quant)
+        .expect("load Qwen3.5 model");
+    let _ = device.synchronize();
+    let load_secs = t_load.elapsed().as_secs_f64();
+
+    let mem_after = crane_core::device::query_gpu_memory(device);
+    let load_vram_delta_mib = match (free_before_load, mem_after) {
+        (Some(free_before), Some((free_after, _))) => {
+            Some(free_before.saturating_sub(free_after) as f64 / (1024.0 * 1024.0))
+        },
+        _ => None,
+    };
+    let load_vram_total_mib = mem_after
+        .map(|(free_after, total)| total.saturating_sub(free_after) as f64 / (1024.0 * 1024.0));
+
+    let short_prefill_ids = model
+        .prepare_inputs(short_prefill_prompt)
+        .expect("tokenize ~238 prompt");
+    let long_prefill_ids = model
+        .prepare_inputs(long_prefill_prompt)
+        .expect("tokenize ~854 prompt");
+    let decode_ids = model
+        .prepare_inputs(decode_prompt)
+        .expect("tokenize decode prompt");
+
+    // 1. Timed prefill at ~238 and ~854 tokens (average of 5 warmed runs each).
+    let prefill_short =
+        measure_prefill_pass(&mut model, device, &short_prefill_ids, free_before_load, 5);
+    let prefill_long =
+        measure_prefill_pass(&mut model, device, &long_prefill_ids, free_before_load, 5);
+
+    // 2. Capture per-layer hidden states at ~238 tokens for VLA accuracy report.
+    model
+        .clear_kv_cache()
+        .expect("clear cache before layerwise capture");
+    let layer_hidden_states: Vec<Vec<f32>> = model
+        .forward_layer_hidden_states(&short_prefill_ids, 0)
+        .expect("forward_layer_hidden_states")
+        .into_iter()
+        .map(|h| {
+            h.flatten_all()
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_device(&Device::Cpu)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        })
+        .collect();
+
+    // 3. Timed incremental greedy decode (`decode_steps` single-token steps).
     model.clear_kv_cache().expect("clear cache before decode");
     let first_logits = model
-        .forward_step(&short_ids, 0)
-        .expect("short prompt prefill");
+        .forward_step(&decode_ids, 0)
+        .expect("decode prompt prefill");
     let mut next_tok = first_logits
         .flatten_all()
         .unwrap()
@@ -355,7 +437,7 @@ fn bench_qwen35_variant(
     let t_decode = Instant::now();
     for step in 1..decode_steps {
         let step_logits = model
-            .forward_step(&[next_tok], short_ids.len() + step - 1)
+            .forward_step(&[next_tok], decode_ids.len() + step - 1)
             .expect("decode forward_step");
         next_tok = step_logits
             .flatten_all()
@@ -377,20 +459,89 @@ fn bench_qwen35_variant(
 
     E2eBenchResult {
         load_secs,
-        vram_delta_mib,
-        vram_total_mib,
-        prefill_tokens: long_ids.len(),
-        prefill_ms,
+        load_vram_delta_mib,
+        load_vram_total_mib,
+        prefill_short,
+        prefill_long,
         decode_tokens: decode_steps - 1,
         decode_ms,
-        prefill_logits,
+        layer_hidden_states,
         generated_ids,
         generated_text,
     }
 }
 
-/// End-to-end Qwen3.5 BF16 vs MXFP8 comparison on CUDA (VRAM, prefill tok/s,
-/// decode tok/s, last-position logit cosine similarity, and greedy outputs).
+fn compare_vectors(reference: &[f32], candidate: &[f32]) -> (f64, f64, f64, f64) {
+    let mut dot = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    let mut cand_sq = 0.0f64;
+    let mut err_sq = 0.0f64;
+    let mut sum_abs = 0.0f64;
+    let mut max_abs = 0.0f64;
+    for (&a, &b) in reference.iter().zip(candidate) {
+        let af = f64::from(a);
+        let bf = f64::from(b);
+        let diff = (af - bf).abs();
+        dot += af * bf;
+        ref_sq += af * af;
+        cand_sq += bf * bf;
+        err_sq += diff * diff;
+        sum_abs += diff;
+        if diff > max_abs {
+            max_abs = diff;
+        }
+    }
+    let cosine = dot / (ref_sq.sqrt() * cand_sq.sqrt()).max(1e-12);
+    let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
+    let mean_abs = sum_abs / reference.len().max(1) as f64;
+    (cosine, rel_l2, mean_abs, max_abs)
+}
+
+fn print_prefill_row(label: &str, bf16: &PrefillRunStats, mxfp8: &PrefillRunStats) {
+    let bf16_tps = bf16.tokens as f64 / (bf16.avg_ms / 1000.0);
+    let mxfp8_tps = mxfp8.tokens as f64 / (mxfp8.avg_ms / 1000.0);
+    let (cosine, _, _, _) = compare_vectors(&bf16.logits, &mxfp8.logits);
+    let top1 = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i)
+    };
+    let b_top1 = top1(&bf16.logits);
+    let m_top1 = top1(&mxfp8.logits);
+    let peak_str = match (
+        bf16.peak_vram_delta_mib,
+        mxfp8.peak_vram_delta_mib,
+        bf16.peak_vram_total_mib,
+        mxfp8.peak_vram_total_mib,
+    ) {
+        (Some(bd), Some(md), Some(bt), Some(mt)) => format!(
+            "  peak_vram_delta: BF16={:.2} GiB MXFP8={:.2} GiB ({:.1}% saved)  peak_total: {:.2}/{:.2} GiB",
+            bd / 1024.0,
+            md / 1024.0,
+            (1.0 - md / bd.max(1e-9)) * 100.0,
+            bt / 1024.0,
+            mt / 1024.0,
+        ),
+        _ => String::new(),
+    };
+    println!(
+        "Prefill {label} ({} tok): BF16={:.2} ms ({:.1} tok/s)  MXFP8={:.2} ms ({:.1} tok/s)  \
+         ratio={:.2}x  logit_cos={cosine:.6} top1={}({b_top1}/{m_top1}){peak_str}",
+        bf16.tokens,
+        bf16.avg_ms,
+        bf16_tps,
+        mxfp8.avg_ms,
+        mxfp8_tps,
+        bf16.avg_ms / mxfp8.avg_ms,
+        b_top1 == m_top1,
+    );
+}
+
+/// End-to-end Qwen3.5 BF16 vs MXFP8 comparison on CUDA:
+/// - Text-decoder latency & peak VRAM at ~238 and ~854 tokens
+/// - Incremental decode tok/s and greedy outputs
+/// - Layerwise hidden-state error (cosine, rel_l2, mean_abs, max_abs) at ~238 tokens
 #[test]
 #[ignore = "needs a local Qwen3.5 checkpoint (CRANE_QWEN35_DIR) and CUDA GPU"]
 fn mxfp8_vs_bf16_end_to_end() {
@@ -401,50 +552,39 @@ fn mxfp8_vs_bf16_end_to_end() {
     let device = Device::Cpu;
 
     let para = "The quick brown fox jumps over the lazy dog near the river bank while the sun sets slowly behind the distant mountains, painting the sky in brilliant shades of orange and purple. ";
-    let long_prompt = format!(
+    let short_prefill_prompt = format!(
         "<|im_start|>user\nHere is some background reading:\n\n{}\n\nIn one short sentence, what color is the sky at sunset in the text above?<|im_end|>\n<|im_start|>assistant\n",
-        para.repeat(24)
+        para.repeat(6)
+    );
+    let long_prefill_prompt = format!(
+        "<|im_start|>user\nHere is some background reading:\n\n{}\n\nIn one short sentence, what color is the sky at sunset in the text above?<|im_end|>\n<|im_start|>assistant\n",
+        para.repeat(25)
     );
     let decode_steps = 64usize;
 
-    let bf16 = bench_qwen35_variant(&dir, &device, None, &long_prompt, PROMPT, decode_steps);
+    let bf16 = bench_qwen35_variant(
+        &dir,
+        &device,
+        None,
+        &short_prefill_prompt,
+        &long_prefill_prompt,
+        PROMPT,
+        decode_steps,
+    );
     let mxfp8 = bench_qwen35_variant(
         &dir,
         &device,
         Some(QuantizationDType::Mxfp8),
-        &long_prompt,
+        &short_prefill_prompt,
+        &long_prefill_prompt,
         PROMPT,
         decode_steps,
     );
 
-    let dot: f64 = bf16
-        .prefill_logits
-        .iter()
-        .zip(&mxfp8.prefill_logits)
-        .map(|(&a, &b)| f64::from(a) * f64::from(b))
-        .sum();
-    let na = bf16
-        .prefill_logits
-        .iter()
-        .map(|&a| f64::from(a).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let nb = mxfp8
-        .prefill_logits
-        .iter()
-        .map(|&b| f64::from(b).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    let cosine = dot / (na * nb);
-
-    let top1 = |v: &[f32]| -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map_or(0, |(i, _)| i)
-    };
-    let bf16_top1 = top1(&bf16.prefill_logits);
-    let mxfp8_top1 = top1(&mxfp8.prefill_logits);
+    let (short_cosine, _, _, _) =
+        compare_vectors(&bf16.prefill_short.logits, &mxfp8.prefill_short.logits);
+    let (long_cosine, _, _, _) =
+        compare_vectors(&bf16.prefill_long.logits, &mxfp8.prefill_long.logits);
 
     let matching_prefix = bf16
         .generated_ids
@@ -453,8 +593,6 @@ fn mxfp8_vs_bf16_end_to_end() {
         .take_while(|(a, b)| a == b)
         .count();
 
-    let bf16_prefill_tps = bf16.prefill_tokens as f64 / (bf16.prefill_ms / 1000.0);
-    let mxfp8_prefill_tps = mxfp8.prefill_tokens as f64 / (mxfp8.prefill_ms / 1000.0);
     let bf16_decode_tps = bf16.decode_tokens as f64 / (bf16.decode_ms / 1000.0);
     let mxfp8_decode_tps = mxfp8.decode_tokens as f64 / (mxfp8.decode_ms / 1000.0);
 
@@ -463,32 +601,26 @@ fn mxfp8_vs_bf16_end_to_end() {
         "Load time:  BF16={:.2}s   MXFP8={:.2}s",
         bf16.load_secs, mxfp8.load_secs
     );
-    if let (Some(b_mib), Some(m_mib)) = (bf16.vram_delta_mib, mxfp8.vram_delta_mib) {
+    if let (Some(b_mib), Some(m_mib)) = (bf16.load_vram_delta_mib, mxfp8.load_vram_delta_mib) {
         println!(
-            "VRAM delta: BF16={:.2} GiB  MXFP8={:.2} GiB  ({:.1}% saved)",
+            "Load VRAM delta: BF16={:.2} GiB  MXFP8={:.2} GiB  ({:.1}% saved)",
             b_mib / 1024.0,
             m_mib / 1024.0,
             (1.0 - m_mib / b_mib) * 100.0
         );
     }
-    if let (Some(b_tot), Some(m_tot)) = (bf16.vram_total_mib, mxfp8.vram_total_mib) {
+    if let (Some(b_tot), Some(m_tot)) = (bf16.load_vram_total_mib, mxfp8.load_vram_total_mib) {
         println!(
-            "VRAM total: BF16={:.2} GiB  MXFP8={:.2} GiB",
+            "Load VRAM total: BF16={:.2} GiB  MXFP8={:.2} GiB",
             b_tot / 1024.0,
             m_tot / 1024.0
         );
     }
+    print_prefill_row("short", &bf16.prefill_short, &mxfp8.prefill_short);
+    print_prefill_row("long ", &bf16.prefill_long, &mxfp8.prefill_long);
     println!(
-        "Prefill ({} tok): BF16={:.1} ms ({:.1} tok/s)  MXFP8={:.1} ms ({:.1} tok/s)  ratio={:.2}x",
-        bf16.prefill_tokens,
-        bf16.prefill_ms,
-        bf16_prefill_tps,
-        mxfp8.prefill_ms,
-        mxfp8_prefill_tps,
-        mxfp8_prefill_tps / bf16_prefill_tps
-    );
-    println!(
-        "Decode  ({} tok): BF16={:.1} ms ({:.1} tok/s)  MXFP8={:.1} ms ({:.1} tok/s)  ratio={:.2}x",
+        "Decode  ({} tok): BF16={:.1} ms ({:.1} tok/s)  MXFP8={:.1} ms ({:.1} tok/s)  \
+         ratio={:.2}x  greedy_prefix={matching_prefix}/{decode_steps}",
         bf16.decode_tokens,
         bf16.decode_ms,
         bf16_decode_tps,
@@ -496,16 +628,40 @@ fn mxfp8_vs_bf16_end_to_end() {
         mxfp8_decode_tps,
         mxfp8_decode_tps / bf16_decode_tps
     );
+
     println!(
-        "Accuracy:   prefill logit cosine={cosine:.6}  top1_match={} ({bf16_top1} vs {mxfp8_top1})  greedy_prefix_match={matching_prefix}/{decode_steps}",
-        bf16_top1 == mxfp8_top1
+        "\n--- Layerwise Hidden-State Error ({} tok, BF16 vs MXFP8) ---",
+        bf16.prefill_short.tokens
+    );
+    let mut min_cos = f64::INFINITY;
+    let mut max_rel_l2 = 0.0f64;
+    for (idx, (b_h, m_h)) in bf16
+        .layer_hidden_states
+        .iter()
+        .zip(&mxfp8.layer_hidden_states)
+        .enumerate()
+    {
+        let (cos, rel_l2, mean_abs, max_abs) = compare_vectors(b_h, m_h);
+        min_cos = min_cos.min(cos);
+        max_rel_l2 = max_rel_l2.max(rel_l2);
+        println!(
+            "  layer[{idx:2}]: cosine={cos:.6}  rel_l2={rel_l2:.5}  mean_abs={mean_abs:.5}  max_abs={max_abs:.4}"
+        );
+    }
+    println!(
+        "Summary: {} layers  min_cosine={min_cos:.6}  max_rel_l2={max_rel_l2:.5}",
+        bf16.layer_hidden_states.len()
     );
     println!("[BF16]  {}", bf16.generated_text);
     println!("[MXFP8] {}", mxfp8.generated_text);
 
     assert!(
-        cosine.is_finite() && cosine > 0.98,
-        "MXFP8 prefill logits diverged too far from BF16 baseline (cosine={cosine:.6})"
+        short_cosine.is_finite() && short_cosine > 0.98,
+        "MXFP8 short-prefill logits diverged from BF16 baseline (cosine={short_cosine:.6})"
+    );
+    assert!(
+        long_cosine.is_finite() && long_cosine > 0.98,
+        "MXFP8 long-prefill logits diverged from BF16 baseline (cosine={long_cosine:.6})"
     );
 }
 

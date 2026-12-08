@@ -574,6 +574,49 @@ impl Qwen3_5TextModel {
         self.run_layers(xs, rope, attention_mask)
     }
 
+    /// Embed `input_ids` `[B, S]` and run every decoder layer, returning each
+    /// layer's pre-final-norm hidden state `[B, S, hidden_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if embedding, masking, or any decoder layer fails.
+    pub fn forward_layer_hidden_states(
+        &mut self,
+        input_ids: &Tensor,
+        start_pos: usize,
+    ) -> Result<Vec<Tensor>> {
+        let (_b, seq_len) = input_ids.dims2()?;
+        let mask = if seq_len > 1 {
+            Some(super::prefill::causal_mask(
+                seq_len,
+                start_pos,
+                self.device(),
+                self.attention_dtype(),
+            )?)
+        } else {
+            None
+        };
+        let mut xs = self.embed_tokens.forward(input_ids)?;
+        if seq_len > 1 && xs.dtype() != self.attention_dtype() {
+            xs = xs.to_dtype(self.attention_dtype())?;
+        }
+        let (cos, sin) = self.rotary.cos_sin(start_pos, seq_len)?;
+        let rope = RopeSlice {
+            cos: &cos,
+            sin: &sin,
+            rot_dim: self.rotary.rot_dim(),
+        };
+        let mut hidden_states = Vec::with_capacity(self.layers.len());
+        for i in 0..self.layers.len() {
+            let layer = &self.layers[i];
+            let gdn_slot = self.gdn_caches[i].as_mut();
+            let attn_slot = self.attn_caches[i].as_mut();
+            xs = layer.forward(&xs, rope, mask.as_ref(), gdn_slot, attn_slot)?;
+            hidden_states.push(xs.clone());
+        }
+        Ok(hidden_states)
+    }
+
     /// Forward pass with **pre-computed hidden states** (vision path).
     ///
     /// `hidden_states` already has image embeddings spliced in at the
@@ -1200,6 +1243,21 @@ impl Model {
     pub fn forward_step(&mut self, input_ids: &[u32], start_pos: usize) -> Result<Tensor> {
         let input = Tensor::new(input_ids, &self.device)?.unsqueeze(0)?;
         self.inner.forward(&input, start_pos, None)
+    }
+
+    /// Run every decoder layer on `input_ids`, returning each layer's hidden
+    /// state `[1, S, hidden_size]` (`len() == self.num_layers()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the forward pass fails.
+    pub fn forward_layer_hidden_states(
+        &mut self,
+        input_ids: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<Tensor>> {
+        let input = Tensor::new(input_ids, &self.device)?.unsqueeze(0)?;
+        self.inner.forward_layer_hidden_states(&input, start_pos)
     }
 
     /// Reset all per-layer GDN and attention caches (between unrelated
