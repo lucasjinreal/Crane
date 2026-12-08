@@ -171,6 +171,52 @@ impl Module for LinearLayer {
 }
 
 impl LinearLayer {
+    /// Projects `xs` through two sibling layers sharing the same input tensor
+    /// (e.g., MLP `gate`/`up` or GDN `in_proj_qkv`/`in_proj_z`).
+    ///
+    /// When both layers are [`LinearLayer::Mxfp8`], `xs` is quantized to MXFP8
+    /// once and reused across both GEMMs. Other variants fall back to calling
+    /// [`Module::forward`] on each layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either projection fails.
+    pub fn forward_pair(first: &Self, second: &Self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
+        if let (Self::Mxfp8(a), Self::Mxfp8(b)) = (first, second) {
+            let mut outs = crate::ops::fp8::Mxfp8Linear::forward_shared(&[a, b], xs)?.into_iter();
+            let first_out = outs.next().expect("forward_shared returned 2 outputs");
+            let second_out = outs.next().expect("forward_shared returned 2 outputs");
+            return Ok((first_out, second_out));
+        }
+        Ok((first.forward(xs)?, second.forward(xs)?))
+    }
+
+    /// Projects `xs` through three sibling layers sharing the same input tensor
+    /// (e.g., Attention `q_proj`/`k_proj`/`v_proj`).
+    ///
+    /// When all three layers are [`LinearLayer::Mxfp8`], `xs` is quantized to
+    /// MXFP8 once and reused across all three GEMMs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any projection fails.
+    pub fn forward_triple(
+        first: &Self,
+        second: &Self,
+        third: &Self,
+        xs: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        if let (Self::Mxfp8(a), Self::Mxfp8(b), Self::Mxfp8(c)) = (first, second, third) {
+            let mut outs =
+                crate::ops::fp8::Mxfp8Linear::forward_shared(&[a, b, c], xs)?.into_iter();
+            let first_out = outs.next().expect("forward_shared returned 3 outputs");
+            let second_out = outs.next().expect("forward_shared returned 3 outputs");
+            let third_out = outs.next().expect("forward_shared returned 3 outputs");
+            return Ok((first_out, second_out, third_out));
+        }
+        Ok((first.forward(xs)?, second.forward(xs)?, third.forward(xs)?))
+    }
+
     /// Projects in F32, returning F32 output regardless of the stored weight
     /// dtype.
     ///
@@ -615,5 +661,61 @@ mod tests {
         let layer_odd =
             quantize_linear_with(Linear::new(w_odd, None), QuantizationDType::Mxfp8).unwrap();
         assert!(matches!(layer_odd, LinearLayer::Standard(_)));
+    }
+
+    #[test]
+    fn forward_pair_and_triple_match_individual_forwards() {
+        let dev = Device::Cpu;
+        let make = |scale: f32, rows: usize| -> Tensor {
+            let vals: Vec<f32> = (0..rows * 32)
+                .map(|i| ((i % 13) as f32 - 6.0) * scale)
+                .collect();
+            Tensor::from_vec(vals, (rows, 32), &dev).unwrap()
+        };
+        let xs_vals: Vec<f32> = (0..2 * 3 * 32)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.25)
+            .collect();
+        let xs = Tensor::from_vec(xs_vals, (2, 3, 32), &dev).unwrap();
+
+        let s0 = LinearLayer::Standard(Linear::new(make(0.1, 4), None));
+        let s1 = LinearLayer::Standard(Linear::new(make(0.2, 6), None));
+        let s2 = LinearLayer::Standard(Linear::new(make(0.15, 8), None));
+
+        let m0 = quantize_linear_with(Linear::new(make(0.1, 4), None), QuantizationDType::Mxfp8)
+            .unwrap();
+        let m1 = quantize_linear_with(Linear::new(make(0.2, 6), None), QuantizationDType::Mxfp8)
+            .unwrap();
+        let m2 = quantize_linear_with(Linear::new(make(0.15, 8), None), QuantizationDType::Mxfp8)
+            .unwrap();
+
+        let to_bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+
+        // All-MXFP8 pair & triple take the shared quantization path.
+        let (p0, p1) = LinearLayer::forward_pair(&m0, &m1, &xs).unwrap();
+        assert_eq!(to_bits(&p0), to_bits(&m0.forward(&xs).unwrap()));
+        assert_eq!(to_bits(&p1), to_bits(&m1.forward(&xs).unwrap()));
+
+        let (t0, t1, t2) = LinearLayer::forward_triple(&m0, &m1, &m2, &xs).unwrap();
+        assert_eq!(to_bits(&t0), to_bits(&m0.forward(&xs).unwrap()));
+        assert_eq!(to_bits(&t1), to_bits(&m1.forward(&xs).unwrap()));
+        assert_eq!(to_bits(&t2), to_bits(&m2.forward(&xs).unwrap()));
+
+        // Standard and mixed variants fall back cleanly to individual forwards.
+        let (sp0, sp1) = LinearLayer::forward_pair(&s0, &m1, &xs).unwrap();
+        assert_eq!(to_bits(&sp0), to_bits(&s0.forward(&xs).unwrap()));
+        assert_eq!(to_bits(&sp1), to_bits(&m1.forward(&xs).unwrap()));
+
+        let (st0, st1, st2) = LinearLayer::forward_triple(&s0, &s1, &s2, &xs).unwrap();
+        assert_eq!(to_bits(&st0), to_bits(&s0.forward(&xs).unwrap()));
+        assert_eq!(to_bits(&st1), to_bits(&s1.forward(&xs).unwrap()));
+        assert_eq!(to_bits(&st2), to_bits(&s2.forward(&xs).unwrap()));
     }
 }

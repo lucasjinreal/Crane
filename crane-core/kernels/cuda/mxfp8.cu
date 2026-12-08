@@ -202,18 +202,32 @@ __device__ __forceinline__ void mxfp8_quantize_swizzled_impl(
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int block_idx = blockIdx.x * 4 + warp;
-    const int total_blocks = m * k_blocks;
-    if (block_idx >= total_blocks) return;
+    const int m_pad = (m + 127) & ~127;
+    const int k_blocks_pad = (k_blocks + 3) & ~3;
+    const int total_padded_blocks = m_pad * k_blocks_pad;
+    if (block_idx >= total_padded_blocks) return;
 
-    const size_t elem_idx = static_cast<size_t>(block_idx) * MXFP8_BLOCK_SIZE + lane;
+    const int row = block_idx / k_blocks_pad;
+    const int kb = block_idx - row * k_blocks_pad;
+
+    // Zero Blackwell 128x4 padding slots inside the same kernel launch so
+    // non-128-multiple prefills (e.g. M=238, M=854) need no separate memset.
+    if (row >= m || kb >= k_blocks) {
+        if (lane == 0) {
+            dst_scales_swizzled[swizzle_scale_idx(row, kb, k_blocks_pad)] = 0u;
+        }
+        return;
+    }
+
+    const size_t elem_idx =
+        (static_cast<size_t>(row) * static_cast<size_t>(k_blocks) + static_cast<size_t>(kb)) *
+            MXFP8_BLOCK_SIZE +
+        lane;
     const float val = load_f32(src, elem_idx);
     uint8_t scale_bits = 0;
     dst_data[elem_idx] = quantize_warp_val(val, &scale_bits);
 
     if (lane == 0) {
-        const int row = block_idx / k_blocks;
-        const int kb = block_idx - row * k_blocks;
-        const int k_blocks_pad = (k_blocks + 3) & ~3;
         dst_scales_swizzled[swizzle_scale_idx(row, kb, k_blocks_pad)] = scale_bits;
     }
 }

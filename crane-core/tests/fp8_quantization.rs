@@ -362,6 +362,42 @@ fn assert_cuda_shape_matches_cpu(
 }
 
 #[cfg(feature = "cuda")]
+fn assert_cuda_shared_matches_solo(
+    layers: &[&Mxfp8Linear],
+    host_x: &Tensor,
+    cpu: &Device,
+    cuda: &Device,
+) -> crane_core::Result<()> {
+    let x_bf16_cuda = host_x.to_dtype(DType::BF16)?.to_device(cuda)?;
+    let shared_outs = Mxfp8Linear::forward_shared(layers, &x_bf16_cuda)?;
+    assert_eq!(shared_outs.len(), layers.len());
+    for (shared, &layer) in shared_outs.iter().zip(layers) {
+        let solo = layer.forward(&x_bf16_cuda)?;
+        let shared_vals = shared
+            .to_dtype(DType::F32)?
+            .to_device(cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let solo_vals = solo
+            .to_dtype(DType::F32)?
+            .to_device(cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let diff = shared_vals
+            .iter()
+            .zip(&solo_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "CUDA forward_shared diverged from solo forward on shape={:?}: max_diff={diff}",
+            host_x.dims()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
@@ -433,6 +469,13 @@ fn cuda_mxfp8_linear_matches_cpu_reference() -> crane_core::Result<()> {
                 &cuda_linear,
                 &ref_bf16_linear,
                 &cuda_bf16_linear,
+                &host_x,
+                &cpu,
+                &cuda,
+            )?;
+
+            assert_cuda_shared_matches_solo(
+                &[&cuda_linear, &cuda_bf16_linear],
                 &host_x,
                 &cpu,
                 &cuda,

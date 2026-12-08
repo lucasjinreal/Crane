@@ -166,15 +166,18 @@ impl GdnInputProjection {
                 in_proj_z,
                 in_proj_b,
                 in_proj_a,
-            } => GdnProjection::from_split(
-                &in_proj_qkv.forward(x)?,
-                &in_proj_z.forward(x)?,
-                &in_proj_b.forward(x)?,
-                &in_proj_a.forward(x)?,
-                dims,
-                batch_size,
-                seq_len,
-            ),
+            } => {
+                let (qkv, z) = LinearLayer::forward_pair(in_proj_qkv, in_proj_z, x)?;
+                GdnProjection::from_split(
+                    &qkv,
+                    &z,
+                    &in_proj_b.forward(x)?,
+                    &in_proj_a.forward(x)?,
+                    dims,
+                    batch_size,
+                    seq_len,
+                )
+            },
             Self::Fused(groups) => {
                 let mut parts: [Option<Tensor>; 4] = Default::default();
                 for (layer, group) in groups {

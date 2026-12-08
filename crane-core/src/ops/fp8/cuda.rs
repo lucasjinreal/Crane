@@ -7,9 +7,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::time::Instant;
 
+use candle_core::cuda_backend::cudarc::driver::sys::CUevent_flags;
 use candle_core::cuda_backend::cudarc::driver::{
-    CudaSlice, CudaStream, CudaView, DeviceRepr, LaunchConfig, PushKernelArg,
+    CudaEvent, CudaSlice, CudaStream, CudaView, DeviceRepr, LaunchConfig, PushKernelArg,
 };
 use candle_core::cuda_backend::{CudaDType, CudaDevice, WrapErr};
 use candle_core::op::BackpropOp;
@@ -75,8 +77,58 @@ struct ActivationScratch {
     scales: CudaSlice<u8>,
 }
 
+/// Weight and optional bias tensors for one layer in [`linear_shared`].
+#[derive(Clone, Copy)]
+pub struct SharedLayerSpec<'a> {
+    pub weight_data: &'a Tensor,
+    pub weight_scales: &'a Tensor,
+    pub bias: Option<&'a Tensor>,
+    pub output_rows: usize,
+}
+
+/// GPU and host timing breakdown for a prefill MXFP8 projection (single or
+/// shared across sibling layers).
+#[derive(Debug, Clone, Copy)]
+pub struct PrefillProfile {
+    /// GPU time spent in `mxfp8_quantize_swizzled` (ms, via CUDA events).
+    pub quant_gpu_ms: f64,
+    /// GPU time spent in `cuBLASLt` / fallback GEMM across all layers (ms, via CUDA events).
+    pub gemm_gpu_ms: f64,
+    /// End-to-end wall time per call (ms), including host launch and output allocation.
+    pub total_wall_ms: f64,
+    /// Host launch + output allocation overhead (`(total_wall_ms - quant_gpu_ms - gemm_gpu_ms).max(0.0)`).
+    pub overhead_ms: f64,
+}
+
 thread_local! {
     static SCRATCH: RefCell<HashMap<usize, ActivationScratch>> = RefCell::new(HashMap::new());
+}
+
+fn with_scratch<R>(
+    dev: &CudaDevice,
+    stream_key: usize,
+    num_elems: usize,
+    scales_len: usize,
+    f: impl FnOnce(&mut ActivationScratch) -> Result<R>,
+) -> Result<R> {
+    SCRATCH.with(|scratch_map| {
+        let mut scratch_map = scratch_map.borrow_mut();
+        let scratch = match scratch_map.entry(stream_key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let data = unsafe { dev.alloc::<u8>(num_elems) }?;
+                let scales = unsafe { dev.alloc::<u8>(scales_len) }?;
+                entry.insert(ActivationScratch { data, scales })
+            },
+        };
+        f(scratch)
+    })
+}
+
+fn record_timed_event(stream: &CudaStream) -> Result<CudaEvent> {
+    stream
+        .record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
+        .w()
 }
 
 fn to_i32(val: usize, name: &str) -> Result<i32> {
@@ -189,10 +241,8 @@ fn launch_quantize_swizzled<InT: CudaDType + DeviceRepr>(
     m: usize,
     k_blocks: usize,
 ) -> Result<()> {
-    let total_blocks = m
-        .checked_mul(k_blocks)
-        .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA block count overflow".into()))?;
-    let _ = to_i32(total_blocks, "total_blocks")?;
+    let total_padded_blocks = swizzled_scales_len(m, k_blocks);
+    let _ = to_i32(total_padded_blocks, "total_padded_blocks")?;
     let m_i = to_i32(m, "m")?;
     let k_blocks_i = to_i32(k_blocks, "k_blocks")?;
 
@@ -210,7 +260,10 @@ fn launch_quantize_swizzled<InT: CudaDType + DeviceRepr>(
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim: (
-                to_u32(total_blocks.div_ceil(WARPS_PER_BLOCK), "quant_grid_x")?,
+                to_u32(
+                    total_padded_blocks.div_ceil(WARPS_PER_BLOCK),
+                    "quant_grid_x",
+                )?,
                 1,
                 1,
             ),
@@ -224,7 +277,6 @@ fn launch_quantize_swizzled<InT: CudaDType + DeviceRepr>(
 
 fn quantize_into_scratch(
     dev: &CudaDevice,
-    stream: &Arc<CudaStream>,
     input: &Tensor,
     scratch: &mut ActivationScratch,
     m: usize,
@@ -240,10 +292,6 @@ fn quantize_into_scratch(
     }
     if scratch.scales.len() < scales_len {
         scratch.scales = unsafe { dev.alloc::<u8>(scales_len) }?;
-    }
-    if !m.is_multiple_of(128) || !k_blocks.is_multiple_of(4) {
-        let mut scales_mut = scratch.scales.slice_mut(0..scales_len);
-        stream.memset_zeros(&mut scales_mut).w()?;
     }
 
     if input.dtype() == DType::BF16 {
@@ -675,27 +723,21 @@ mod cublaslt_mxfp8 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_prefill_typed<OutT: CudaDType + DeviceRepr>(
+fn run_gemm_into_buf<OutT: CudaDType + DeviceRepr>(
     dev: &CudaDevice,
     stream: &Arc<CudaStream>,
-    input: &Tensor,
+    scratch: &ActivationScratch,
     weight_data: &Tensor,
     weight_scales: &Tensor,
     fused_bias: Option<&Tensor>,
+    output_buf: &mut CudaSlice<OutT>,
     m: usize,
     output_rows: usize,
     cols: usize,
     out_is_bf16: bool,
-    out_dims: Vec<usize>,
-) -> Result<(Tensor, bool)> {
-    let k_blocks = cols / MXFP8_BLOCK_SIZE;
-    let num_elems = m
-        .checked_mul(cols)
-        .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA activation size overflow".into()))?;
-    let scales_len = swizzled_scales_len(m, k_blocks);
-    let out_elems = m
-        .checked_mul(output_rows)
-        .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA output size overflow".into()))?;
+) -> Result<bool> {
+    #[cfg(not(has_cublaslt_mxfp8))]
+    let _ = stream;
 
     let (w_data_storage, w_data_layout) = weight_data.storage_and_layout();
     let w_data_view =
@@ -713,82 +755,161 @@ fn run_prefill_typed<OutT: CudaDType + DeviceRepr>(
         None => None,
     };
 
-    let mut output_buf = unsafe { dev.alloc::<OutT>(out_elems) }?;
-    let stream_key = Arc::as_ptr(stream).addr();
-
-    let bias_fused = SCRATCH.with(|scratch_map| -> Result<bool> {
-        let mut scratch_map = scratch_map.borrow_mut();
-        let scratch = match scratch_map.entry(stream_key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let data = unsafe { dev.alloc::<u8>(num_elems) }?;
-                let scales = unsafe { dev.alloc::<u8>(scales_len) }?;
-                entry.insert(ActivationScratch { data, scales })
-            },
-        };
-        quantize_into_scratch(dev, stream, input, scratch, m, cols, scales_len)?;
-
-        // Try native Blackwell cuBLASLt VEC32_UE8M0 Tensor Core GEMM first.
-        #[cfg(has_cublaslt_mxfp8)]
-        {
-            if out_is_bf16
-                && bias_view.is_some()
-                && cublaslt_mxfp8::try_matmul(
-                    stream,
-                    &w_data_view,
-                    &w_scales_view,
-                    &scratch.data,
-                    &scratch.scales,
-                    bias_view.as_ref(),
-                    &mut output_buf,
-                    m,
-                    output_rows,
-                    cols,
-                    out_is_bf16,
-                )?
-            {
-                return Ok(true);
-            }
-            if cublaslt_mxfp8::try_matmul(
+    // Try native Blackwell cuBLASLt VEC32_UE8M0 Tensor Core GEMM first.
+    #[cfg(has_cublaslt_mxfp8)]
+    {
+        if out_is_bf16
+            && bias_view.is_some()
+            && cublaslt_mxfp8::try_matmul(
                 stream,
                 &w_data_view,
                 &w_scales_view,
                 &scratch.data,
                 &scratch.scales,
-                None,
-                &mut output_buf,
+                bias_view.as_ref(),
+                output_buf,
                 m,
                 output_rows,
                 cols,
                 out_is_bf16,
-            )? {
-                return Ok(false);
-            }
+            )?
+        {
+            return Ok(true);
         }
-
-        // Portable uint4-vectorized fallback (also fuses matching bias).
-        let fallback_kernel = if out_is_bf16 {
-            "mxfp8_matmul_t_swizzled_bf16"
-        } else {
-            "mxfp8_matmul_t_swizzled_f32"
-        };
-        launch_matmul_t_swizzled(
-            dev,
-            fallback_kernel,
-            &scratch.data,
-            &scratch.scales,
+        if cublaslt_mxfp8::try_matmul(
+            stream,
             &w_data_view,
             &w_scales_view,
-            bias_view.as_ref(),
-            &mut output_buf,
+            &scratch.data,
+            &scratch.scales,
+            None,
+            output_buf,
             m,
             output_rows,
             cols,
-        )?;
-        Ok(bias_view.is_some())
+            out_is_bf16,
+        )? {
+            return Ok(false);
+        }
+    }
+
+    // Portable uint4-vectorized fallback (also fuses matching bias).
+    let fallback_kernel = if out_is_bf16 {
+        "mxfp8_matmul_t_swizzled_bf16"
+    } else {
+        "mxfp8_matmul_t_swizzled_f32"
+    };
+    launch_matmul_t_swizzled(
+        dev,
+        fallback_kernel,
+        &scratch.data,
+        &scratch.scales,
+        &w_data_view,
+        &w_scales_view,
+        bias_view.as_ref(),
+        output_buf,
+        m,
+        output_rows,
+        cols,
+    )?;
+    Ok(bias_view.is_some())
+}
+
+struct PreparedLayer {
+    weight_data: Tensor,
+    weight_scales: Tensor,
+    bias: Option<Tensor>,
+    output_rows: usize,
+    out_dims: Vec<usize>,
+}
+
+fn prepare_layers(
+    specs: &[SharedLayerSpec<'_>],
+    input_dims: &[usize],
+) -> Result<Vec<PreparedLayer>> {
+    specs
+        .iter()
+        .map(|spec| {
+            let mut out_dims = input_dims.to_vec();
+            if let Some(last) = out_dims.last_mut() {
+                *last = spec.output_rows;
+            }
+            Ok(PreparedLayer {
+                weight_data: spec.weight_data.contiguous()?,
+                weight_scales: spec.weight_scales.contiguous()?,
+                bias: spec.bias.map(Tensor::contiguous).transpose()?,
+                output_rows: spec.output_rows,
+                out_dims,
+            })
+        })
+        .collect()
+}
+
+fn run_prefill_shared_typed<OutT: CudaDType + DeviceRepr>(
+    dev: &CudaDevice,
+    stream: &Arc<CudaStream>,
+    input: &Tensor,
+    layers: &[PreparedLayer],
+    m: usize,
+    cols: usize,
+    out_dtype: DType,
+) -> Result<Vec<Tensor>> {
+    let k_blocks = cols / MXFP8_BLOCK_SIZE;
+    let num_elems = m
+        .checked_mul(cols)
+        .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA activation size overflow".into()))?;
+    let scales_len = swizzled_scales_len(m, k_blocks);
+    let out_is_bf16 = out_dtype == DType::BF16;
+    let stream_key = Arc::as_ptr(stream).addr();
+
+    let raw_outputs = with_scratch(dev, stream_key, num_elems, scales_len, |scratch| {
+        quantize_into_scratch(dev, input, scratch, m, cols, scales_len)?;
+
+        let mut results = Vec::with_capacity(layers.len());
+        for layer in layers {
+            if layer.output_rows == 0 {
+                results.push((
+                    Tensor::zeros(layer.out_dims.as_slice(), out_dtype, input.device())?,
+                    true,
+                ));
+                continue;
+            }
+            let out_elems = m
+                .checked_mul(layer.output_rows)
+                .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA output size overflow".into()))?;
+            let mut output_buf = unsafe { dev.alloc::<OutT>(out_elems) }?;
+            let fused_bias = layer.bias.as_ref().filter(|b| b.dtype() == out_dtype);
+            let bias_fused = run_gemm_into_buf(
+                dev,
+                stream,
+                scratch,
+                &layer.weight_data,
+                &layer.weight_scales,
+                fused_bias,
+                &mut output_buf,
+                m,
+                layer.output_rows,
+                cols,
+                out_is_bf16,
+            )?;
+            results.push((
+                wrap_output(output_buf, dev.clone(), layer.out_dims.clone()),
+                bias_fused,
+            ));
+        }
+        Ok(results)
     })?;
 
-    Ok((wrap_output(output_buf, dev.clone(), out_dims), bias_fused))
+    raw_outputs
+        .into_iter()
+        .zip(layers)
+        .map(
+            |((out, bias_fused), layer)| match (&layer.bias, bias_fused) {
+                (Some(b), false) => out.broadcast_add(&b.to_dtype(out_dtype)?),
+                _ => Ok(out),
+            },
+        )
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -845,6 +966,105 @@ fn try_launch_decode_m1(
     }
 }
 
+/// Quantizes `input` (`[..., cols]`, CUDA `BF16`/`F32`/`F16`) to MXFP8 once in
+/// VRAM and projects it through every layer in `specs`, reusing the packed
+/// activations and swizzled `E8M0` scales across all prefill GEMMs.
+///
+/// For `M = 1` decode, dispatches each layer to the single-launch shared-memory
+/// `uint4` decode kernel.
+///
+/// # Errors
+///
+/// Returns an error if `out_dtype` is not `BF16` or `F32`, if tensors are not
+/// on CUDA with compatible shapes, if launch dimensions overflow CUDA limits,
+/// or if kernel / `cuBLASLt` execution fails.
+pub fn linear_shared(
+    input: &Tensor,
+    specs: &[SharedLayerSpec<'_>],
+    cols: usize,
+    out_dtype: DType,
+) -> Result<Vec<Tensor>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !matches!(out_dtype, DType::BF16 | DType::F32) {
+        bail!("mxfp8 CUDA linear only outputs BF16 or F32, got {out_dtype:?}");
+    }
+
+    let dims = input.dims();
+    let Some(&last) = dims.last() else {
+        bail!("mxfp8 CUDA linear expects input rank >= 1");
+    };
+    if last != cols {
+        bail!("mxfp8 CUDA input width ({last}) does not match weight cols ({cols})");
+    }
+
+    let m: usize = dims[..dims.len() - 1].iter().product();
+    let layers = prepare_layers(specs, dims)?;
+
+    // Avoid launching zero-sized CUDA grids on empty tensors.
+    if m == 0 || cols == 0 {
+        return layers
+            .iter()
+            .map(|l| Tensor::zeros(l.out_dims.as_slice(), out_dtype, input.device()))
+            .collect();
+    }
+
+    let input = match input.dtype() {
+        DType::BF16 | DType::F32 => input.contiguous()?,
+        _ => input.to_dtype(DType::F32)?.contiguous()?,
+    };
+    let dev = input.device().as_cuda_device()?.clone();
+    let stream = dev.cuda_stream();
+
+    // Fast path 1: single-launch fused M=1 decode (zero scratch allocation).
+    if m == 1
+        && cols <= MAX_DECODE_SMEM_K
+        && (input.dtype(), out_dtype) != (DType::F32, DType::BF16)
+    {
+        let mut outs = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            if layer.output_rows == 0 {
+                outs.push(Tensor::zeros(
+                    layer.out_dims.as_slice(),
+                    out_dtype,
+                    input.device(),
+                )?);
+                continue;
+            }
+            let fused_bias = layer.bias.as_ref().filter(|b| b.dtype() == out_dtype);
+            if let Some(out) = try_launch_decode_m1(
+                &dev,
+                &input,
+                &layer.weight_data,
+                &layer.weight_scales,
+                fused_bias,
+                layer.output_rows,
+                cols,
+                out_dtype,
+                &layer.out_dims,
+            )? {
+                let out = match (&layer.bias, fused_bias) {
+                    (Some(b), None) => out.broadcast_add(&b.to_dtype(out_dtype)?),
+                    _ => Ok(out),
+                }?;
+                outs.push(out);
+            }
+        }
+        if outs.len() == layers.len() {
+            return Ok(outs);
+        }
+    }
+
+    // Fast path 2: multi-row prefill quantizing `input` once into scratch and
+    // reusing it across every cuBLASLt SM120 GEMM (or uint4 fallback).
+    if out_dtype == DType::BF16 {
+        run_prefill_shared_typed::<bf16>(&dev, &stream, &input, &layers, m, cols, out_dtype)
+    } else {
+        run_prefill_shared_typed::<f32>(&dev, &stream, &input, &layers, m, cols, out_dtype)
+    }
+}
+
 /// Quantizes `input` (`[..., cols]`, CUDA `BF16`/`F32`/`F16`) to MXFP8 in VRAM
 /// and computes `Y = X_q @ W_q^T (+ bias)` in `out_dtype` (`BF16` or `F32`)
 /// using GPU-resident `(weight_data, weight_scales)` `U8` tensors (with
@@ -869,96 +1089,163 @@ pub fn linear(
     cols: usize,
     out_dtype: DType,
 ) -> Result<Tensor> {
-    if !matches!(out_dtype, DType::BF16 | DType::F32) {
-        bail!("mxfp8 CUDA linear only outputs BF16 or F32, got {out_dtype:?}");
-    }
+    let spec = SharedLayerSpec {
+        weight_data,
+        weight_scales,
+        bias,
+        output_rows,
+    };
+    let mut outs = linear_shared(input, &[spec], cols, out_dtype)?;
+    outs.pop()
+        .ok_or_else(|| candle_core::Error::Msg("mxfp8 linear_shared returned empty output".into()))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn profile_prefill_typed<OutT: CudaDType + DeviceRepr>(
+    dev: &CudaDevice,
+    stream: &Arc<CudaStream>,
+    input: &Tensor,
+    specs: &[SharedLayerSpec<'_>],
+    layers: &[PreparedLayer],
+    m: usize,
+    cols: usize,
+    out_dtype: DType,
+    iters: usize,
+) -> Result<PrefillProfile> {
+    let iters_f64 = f64::from(to_u32(iters, "profile_iters")?);
+    let k_blocks = cols / MXFP8_BLOCK_SIZE;
+    let num_elems = m
+        .checked_mul(cols)
+        .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA activation size overflow".into()))?;
+    let scales_len = swizzled_scales_len(m, k_blocks);
+    let out_is_bf16 = out_dtype == DType::BF16;
+    let stream_key = Arc::as_ptr(stream).addr();
+
+    // Warm up scratch, PTX functions, and cuBLASLt heuristic plans.
+    for _ in 0..10 {
+        std::hint::black_box(linear_shared(input, specs, cols, out_dtype)?);
+    }
+    stream.synchronize().w()?;
+
+    // 1. End-to-end wall time (quantize + GEMMs + output allocations + launch).
+    let wall_start = Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(linear_shared(input, specs, cols, out_dtype)?);
+    }
+    stream.synchronize().w()?;
+    let total_wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0 / iters_f64;
+
+    // 2. Separate GPU event timings for activation quantization and GEMM(s).
+    let mut prealloc_bufs: Vec<CudaSlice<OutT>> = layers
+        .iter()
+        .map(|l| {
+            let elems = m
+                .checked_mul(l.output_rows)
+                .ok_or_else(|| candle_core::Error::Msg("mxfp8 CUDA output size overflow".into()))?;
+            unsafe { dev.alloc::<OutT>(elems) }
+        })
+        .collect::<Result<_>>()?;
+
+    let (quant_gpu_ms, gemm_gpu_ms) =
+        with_scratch(dev, stream_key, num_elems, scales_len, |scratch| {
+            let quant_start = record_timed_event(stream)?;
+            for _ in 0..iters {
+                quantize_into_scratch(dev, input, scratch, m, cols, scales_len)?;
+            }
+            let quant_end = record_timed_event(stream)?;
+            let quant_ms = f64::from(quant_start.elapsed_ms(&quant_end).w()?) / iters_f64;
+
+            let gemm_start = record_timed_event(stream)?;
+            for _ in 0..iters {
+                for (layer, out_buf) in layers.iter().zip(&mut prealloc_bufs) {
+                    let fused_bias = layer.bias.as_ref().filter(|b| b.dtype() == out_dtype);
+                    let _ = run_gemm_into_buf(
+                        dev,
+                        stream,
+                        scratch,
+                        &layer.weight_data,
+                        &layer.weight_scales,
+                        fused_bias,
+                        out_buf,
+                        m,
+                        layer.output_rows,
+                        cols,
+                        out_is_bf16,
+                    )?;
+                }
+            }
+            let gemm_end = record_timed_event(stream)?;
+            let gemm_ms = f64::from(gemm_start.elapsed_ms(&gemm_end).w()?) / iters_f64;
+
+            Ok((quant_ms, gemm_ms))
+        })?;
+
+    let overhead_ms = (total_wall_ms - quant_gpu_ms - gemm_gpu_ms).max(0.0);
+    Ok(PrefillProfile {
+        quant_gpu_ms,
+        gemm_gpu_ms,
+        total_wall_ms,
+        overhead_ms,
+    })
+}
+
+/// Profiles activation quantization, `cuBLASLt` / fallback GEMM, and host
+/// launch/allocation overhead separately for one or more sibling prefill layers
+/// sharing `input`.
+///
+/// # Errors
+///
+/// Returns an error if `specs` is empty, `iters == 0`, `out_dtype` is not
+/// `BF16` or `F32`, shapes mismatch, or CUDA event / kernel calls fail.
+pub fn profile_prefill(
+    input: &Tensor,
+    specs: &[SharedLayerSpec<'_>],
+    cols: usize,
+    out_dtype: DType,
+    iters: usize,
+) -> Result<PrefillProfile> {
+    if specs.is_empty() {
+        bail!("mxfp8 profile_prefill requires at least one layer");
+    }
+    if iters == 0 {
+        bail!("mxfp8 profile_prefill requires iters > 0");
+    }
+    if !matches!(out_dtype, DType::BF16 | DType::F32) {
+        bail!("mxfp8 CUDA profile_prefill only outputs BF16 or F32, got {out_dtype:?}");
+    }
     let dims = input.dims();
     let Some(&last) = dims.last() else {
-        bail!("mxfp8 CUDA linear expects input rank >= 1");
+        bail!("mxfp8 CUDA profile_prefill expects input rank >= 1");
     };
     if last != cols {
         bail!("mxfp8 CUDA input width ({last}) does not match weight cols ({cols})");
     }
-
     let m: usize = dims[..dims.len() - 1].iter().product();
-    let mut out_dims = dims.to_vec();
-    if let Some(d) = out_dims.last_mut() {
-        *d = output_rows;
+    if m < 2 || cols == 0 {
+        bail!(
+            "mxfp8 CUDA profile_prefill requires prefill batch*seq >= 2 and cols > 0 (got m={m}, cols={cols})"
+        );
     }
-
-    // Avoid launching zero-sized CUDA grids on empty tensors.
-    if m == 0 || output_rows == 0 || cols == 0 {
-        return Tensor::zeros(out_dims, out_dtype, input.device());
+    if specs.iter().any(|s| s.output_rows == 0) {
+        bail!("mxfp8 CUDA profile_prefill requires non-empty output_rows for every layer");
     }
 
     let input = match input.dtype() {
         DType::BF16 | DType::F32 => input.contiguous()?,
         _ => input.to_dtype(DType::F32)?.contiguous()?,
     };
-    let weight_data = weight_data.contiguous()?;
-    let weight_scales = weight_scales.contiguous()?;
-    let bias = bias.map(Tensor::contiguous).transpose()?;
-    let fused_bias = bias.as_ref().filter(|b| b.dtype() == out_dtype);
-
+    let layers = prepare_layers(specs, dims)?;
     let dev = input.device().as_cuda_device()?.clone();
     let stream = dev.cuda_stream();
 
-    // Fast path 1: single-launch fused M=1 decode (zero scratch allocation).
-    if m == 1
-        && cols <= MAX_DECODE_SMEM_K
-        && let Some(out) = try_launch_decode_m1(
-            &dev,
-            &input,
-            &weight_data,
-            &weight_scales,
-            fused_bias,
-            output_rows,
-            cols,
-            out_dtype,
-            &out_dims,
-        )?
-    {
-        return match (&bias, fused_bias) {
-            (Some(b), None) => out.broadcast_add(&b.to_dtype(out_dtype)?),
-            _ => Ok(out),
-        };
-    }
-
-    // Fast path 2: multi-row prefill via cuBLASLt SM120 Tensor Cores (or uint4 fallback).
-    let (out, bias_fused) = if out_dtype == DType::BF16 {
-        run_prefill_typed::<bf16>(
-            &dev,
-            &stream,
-            &input,
-            &weight_data,
-            &weight_scales,
-            fused_bias,
-            m,
-            output_rows,
-            cols,
-            true,
-            out_dims,
-        )?
+    if out_dtype == DType::BF16 {
+        profile_prefill_typed::<bf16>(
+            &dev, &stream, &input, specs, &layers, m, cols, out_dtype, iters,
+        )
     } else {
-        run_prefill_typed::<f32>(
-            &dev,
-            &stream,
-            &input,
-            &weight_data,
-            &weight_scales,
-            fused_bias,
-            m,
-            output_rows,
-            cols,
-            false,
-            out_dims,
-        )?
-    };
-
-    match (&bias, bias_fused) {
-        (Some(b), false) => out.broadcast_add(&b.to_dtype(out_dtype)?),
-        _ => Ok(out),
+        profile_prefill_typed::<f32>(
+            &dev, &stream, &input, specs, &layers, m, cols, out_dtype, iters,
+        )
     }
 }
 
@@ -992,13 +1279,9 @@ pub fn quantize_weight(weight: &Tensor) -> Result<(Tensor, Tensor)> {
         _ => weight.to_dtype(DType::F32)?.contiguous()?,
     };
     let dev = weight.device().as_cuda_device()?.clone();
-    let stream = dev.cuda_stream();
 
     let mut data_buf = unsafe { dev.alloc::<u8>(num_elems) }?;
     let mut scales_buf = unsafe { dev.alloc::<u8>(scales_len) }?;
-    if !rows.is_multiple_of(128) || !k_blocks.is_multiple_of(4) {
-        stream.memset_zeros(&mut scales_buf).w()?;
-    }
 
     if weight.dtype() == DType::BF16 {
         launch_quantize_swizzled::<bf16>(

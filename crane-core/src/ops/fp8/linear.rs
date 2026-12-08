@@ -314,6 +314,29 @@ impl Mxfp8Linear {
         Ok((m, out_dims))
     }
 
+    fn forward_cpu_quantized(
+        &self,
+        x_q: &Mxfp8Matrix,
+        out_dims: Vec<usize>,
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        let Mxfp8Storage::Cpu(weight) = &self.storage else {
+            bail!("mxfp8 CPU projection called on non-CPU storage");
+        };
+        let out_vals = x_q.matmul_t(weight)?;
+        let out = Tensor::from_vec(out_vals, out_dims, &self.device)?;
+        let out = if let Some(ref bias) = self.bias {
+            out.broadcast_add(&bias.to_dtype(DType::F32)?)?
+        } else {
+            out
+        };
+        if out_dtype == DType::F32 {
+            Ok(out)
+        } else {
+            out.to_dtype(out_dtype)
+        }
+    }
+
     /// Runs the linear projection and returns outputs in `xs.dtype()`.
     ///
     /// On CUDA with `BF16` inputs, quantization, GEMM/decode, bias addition,
@@ -370,6 +393,115 @@ impl Mxfp8Linear {
         }
     }
 
+    /// Projects `xs` through multiple sibling [`Mxfp8Linear`] layers that share
+    /// the same input tensor (e.g., MLP `gate`/`up`, Attention `q`/`k`/`v`, or
+    /// GDN `in_proj_qkv`/`in_proj_z`), quantizing `xs` once and reusing the
+    /// packed MXFP8 activations and swizzled `E8M0` scales across all GEMMs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any layer fails input shape/device validation, if
+    /// layers live on mismatched devices, or if quantization/matmul/cast fails.
+    pub fn forward_shared(layers: &[&Self], xs: &Tensor) -> Result<Vec<Tensor>> {
+        let first = match layers {
+            [] => return Ok(Vec::new()),
+            [only] => return Ok(vec![only.forward(xs)?]),
+            [first, ..] => first,
+        };
+
+        let validated: Vec<_> = layers
+            .iter()
+            .map(|layer| layer.validate_input(xs))
+            .collect::<Result<_>>()?;
+        let m = validated[0].0;
+        let dtype = xs.dtype();
+
+        match &first.storage {
+            Mxfp8Storage::Cpu(_) => {
+                let x_vals = xs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let x_q = Mxfp8Matrix::from_f32(&x_vals, m, first.cols)?;
+                layers
+                    .iter()
+                    .zip(validated)
+                    .map(|(layer, (_, out_dims))| {
+                        layer.forward_cpu_quantized(&x_q, out_dims, dtype)
+                    })
+                    .collect()
+            },
+            Mxfp8Storage::Cuda { .. } => {
+                #[cfg(feature = "cuda")]
+                {
+                    let mut specs = Vec::with_capacity(layers.len());
+                    for layer in layers {
+                        let Mxfp8Storage::Cuda { data, scales } = &layer.storage else {
+                            bail!("mxfp8 forward_shared received mixed CPU and CUDA layers");
+                        };
+                        specs.push(super::cuda::SharedLayerSpec {
+                            weight_data: data,
+                            weight_scales: scales,
+                            bias: layer.bias.as_ref(),
+                            output_rows: layer.rows,
+                        });
+                    }
+                    let native_out = if matches!(dtype, DType::BF16 | DType::F32) {
+                        dtype
+                    } else {
+                        DType::F32
+                    };
+                    let outs = super::cuda::linear_shared(xs, &specs, first.cols, native_out)?;
+                    if native_out == dtype {
+                        Ok(outs)
+                    } else {
+                        outs.into_iter().map(|t| t.to_dtype(dtype)).collect()
+                    }
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    bail!(
+                        "CUDA MXFP8 execution requires building crane-core with `--features cuda`"
+                    )
+                }
+            },
+        }
+    }
+
+    /// Profiles CUDA activation quantization, GEMM, and host launch/allocation
+    /// overhead separately for one or more sibling layers sharing `xs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `layers` is empty, any layer fails validation or is
+    /// not CUDA-resident, `iters == 0`, or CUDA profiling fails.
+    #[cfg(feature = "cuda")]
+    pub fn profile_cuda_prefill(
+        layers: &[&Self],
+        xs: &Tensor,
+        iters: usize,
+    ) -> Result<super::cuda::PrefillProfile> {
+        let Some(&first) = layers.first() else {
+            bail!("mxfp8 profile_cuda_prefill requires at least one layer");
+        };
+        let mut specs = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let _ = layer.validate_input(xs)?;
+            let Mxfp8Storage::Cuda { data, scales } = &layer.storage else {
+                bail!("mxfp8 profile_cuda_prefill requires CUDA-resident layers");
+            };
+            specs.push(super::cuda::SharedLayerSpec {
+                weight_data: data,
+                weight_scales: scales,
+                bias: layer.bias.as_ref(),
+                output_rows: layer.rows,
+            });
+        }
+        let out_dtype = if xs.dtype() == DType::BF16 {
+            DType::BF16
+        } else {
+            DType::F32
+        };
+        super::cuda::profile_prefill(xs, &specs, first.cols, out_dtype, iters)
+    }
+
     /// Runs the linear projection and returns `F32` outputs.
     ///
     /// Execution strictly stays on `self.device` and never silently falls back
@@ -384,16 +516,10 @@ impl Mxfp8Linear {
         let (m, out_dims) = self.validate_input(xs)?;
 
         match &self.storage {
-            Mxfp8Storage::Cpu(weight) => {
+            Mxfp8Storage::Cpu(_) => {
                 let x_vals = xs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
                 let x_q = Mxfp8Matrix::from_f32(&x_vals, m, self.cols)?;
-                let out_vals = x_q.matmul_t(weight)?;
-                let out = Tensor::from_vec(out_vals, out_dims, &self.device)?;
-                if let Some(ref bias) = self.bias {
-                    out.broadcast_add(&bias.to_dtype(DType::F32)?)
-                } else {
-                    Ok(out)
-                }
+                self.forward_cpu_quantized(&x_q, out_dims, DType::F32)
             },
             Mxfp8Storage::Cuda { data, scales } => {
                 #[cfg(feature = "cuda")]
@@ -557,6 +683,79 @@ mod tests {
             panic!("expected CPU storage on both layers");
         }
         assert_eq!(moved.out_features(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn forward_shared_matches_individual_forwards_bit_exact() -> Result<()> {
+        let dev = Device::Cpu;
+        let make_tensor = |seed: u64, shape: &[usize]| -> Result<Tensor> {
+            let count: usize = shape.iter().product();
+            let mut state = seed;
+            let vals: Vec<f32> = (0..count)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    f32::from(u16::try_from((state >> 48) & 0xFFFF).unwrap_or(0)) / 32768.0 - 1.0
+                })
+                .collect();
+            Tensor::from_vec(vals, shape, &dev)
+        };
+
+        // Heterogeneous output widths like Q/K/V, mix of biased and unbiased.
+        let l0 = Mxfp8Linear::from_weight(&make_tensor(1, &[8, 64])?, None)?;
+        let l1 = Mxfp8Linear::from_weight(&make_tensor(2, &[4, 64])?, Some(make_tensor(3, &[4])?))?;
+        let l2 = Mxfp8Linear::from_weight(&make_tensor(4, &[6, 64])?, None)?;
+        let xs = make_tensor(5, &[2, 3, 64])?;
+
+        // Empty and single-layer edge cases.
+        assert!(matches!(
+            Mxfp8Linear::forward_shared(&[], &xs)?.as_slice(),
+            []
+        ));
+        let single = Mxfp8Linear::forward_shared(&[&l0], &xs)?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0]
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+            l0.forward(&xs)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        );
+
+        // Shared triple matches individual calls bit-for-bit on F32 and BF16.
+        for input in [&xs, &xs.to_dtype(DType::BF16)?] {
+            let shared = Mxfp8Linear::forward_shared(&[&l0, &l1, &l2], input)?;
+            assert_eq!(shared.len(), 3);
+            for (got, layer) in shared.iter().zip([&l0, &l1, &l2]) {
+                let expected = layer.forward(input)?;
+                assert_eq!(got.dtype(), expected.dtype());
+                assert_eq!(got.dims(), expected.dims());
+                let got_bits: Vec<u32> = got
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                let exp_bits: Vec<u32> = expected
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(got_bits, exp_bits);
+            }
+        }
         Ok(())
     }
 }

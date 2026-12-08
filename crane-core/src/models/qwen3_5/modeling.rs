@@ -610,11 +610,8 @@ impl FullAttention {
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _) = x.dims3()?;
 
-        let q_out = self.q_proj.forward(x)?;
-        let k_proj_out = self.k_proj.forward(x)?;
-        let v_proj_out = self.v_proj.forward(x)?;
-        let k = k_proj_out;
-        let v = v_proj_out;
+        let (q_out, k, v) =
+            LinearLayer::forward_triple(&self.q_proj, &self.k_proj, &self.v_proj, x)?;
 
         let (q, gate) = if self.has_output_gate {
             // HF splits `[query | gate]` PER HEAD, not on the flat axis:
@@ -933,8 +930,7 @@ impl Mlp {
 
 impl Module for Mlp {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate.forward(x)?;
-        let up = self.up.forward(x)?;
+        let (gate, up) = LinearLayer::forward_pair(&self.gate, &self.up, x)?;
         let h = if matches!(gate.dtype(), DType::BF16 | DType::F16) {
             crate::ops::float_math::swiglu_low_precision(&gate, &up)?
         } else {
