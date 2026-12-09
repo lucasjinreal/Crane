@@ -378,8 +378,9 @@ impl Qwen4ExpTextModel {
         } else {
             None
         };
-        // Same compute dtypes as the Qwen 3.5 GGUF path.
-        let dtype = if device.is_cuda() {
+        // Same compute dtypes as the Qwen 3.5 GGUF path; F16 on CUDA GPUs
+        // without BF16 kernels (pre-sm_80, e.g. V100).
+        let dtype = if crate::utils::cuda_has_bf16(device) {
             DType::BF16
         } else if device.is_cpu() {
             DType::F32

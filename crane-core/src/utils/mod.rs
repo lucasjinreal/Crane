@@ -48,6 +48,28 @@ pub fn cuda_is_available() -> bool {
     candle_cuda_is_available()
 }
 
+/// Whether `device` is a CUDA device that can compute in BF16: compute
+/// capability >= 8.0. candle builds its BF16 kernels only for sm_80+, so on
+/// older GPUs (e.g. V100, sm_70) every BF16 op fails to load; use F16 there.
+#[must_use]
+pub fn cuda_has_bf16(device: &Device) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute_enum as Attr;
+        device.as_cuda_device().is_ok_and(|dev| {
+            dev.cuda_stream()
+                .context()
+                .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .is_ok_and(|major| major >= 8)
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
 /// Adds ROCm/HIP and SYCL device detection to `Device`.
 pub trait DeviceExt {
     /// Returns `true` if this device is a ROCm/HIP device.
