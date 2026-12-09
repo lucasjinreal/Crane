@@ -423,12 +423,14 @@ impl PackedTable {
     }
 }
 
-/// Per-sequence PLE state: the hash window and the conv history.
+/// Per-sequence PLE state: the hash window (host) and the conv history
+/// (device).
+#[derive(Clone)]
 pub struct PleState {
     window: NgramWindow,
     /// Last `(kernel - 1) * dilation` conv inputs `[hist, hc * hidden]`;
     /// `None` before the first token (reads as zeros).
-    conv: Option<Tensor>,
+    pub conv: Option<Tensor>,
 }
 
 impl PleState {
@@ -587,7 +589,10 @@ impl PleLayer {
     }
 
     /// PLE contribution for one sequence, to be added to `streams`
-    /// (`[seq, hc * hidden]`). `embeddings` come from [`Self::embed`].
+    /// (`[seq, hc * hidden]`). `embeddings` come from [`Self::embed`]; `conv`
+    /// is the sequence's [`PleState::conv`], advanced past these positions.
+    /// Device work only (the host side is all in [`Self::embed`]), so a
+    /// single-token call can be captured in a CUDA graph.
     ///
     /// # Errors
     ///
@@ -596,7 +601,7 @@ impl PleLayer {
         &self,
         streams: &Tensor,
         embeddings: &Tensor,
-        state: &mut PleState,
+        conv: &mut Option<Tensor>,
     ) -> Result<Tensor> {
         let (seq, wide) = streams.dims2()?;
         let dtype = streams.dtype();
@@ -618,18 +623,18 @@ impl PleLayer {
             .broadcast_mul(&value.unsqueeze(1)?)?
             .reshape((seq, wide))?;
 
-        let conv = self.dilated_conv(&self.norm_conv.forward(&gated)?, state)?;
-        gated + candle_nn::ops::silu(&conv)?
+        let out = self.dilated_conv(&self.norm_conv.forward(&gated)?, conv)?;
+        gated + candle_nn::ops::silu(&out)?
     }
 
     /// Depthwise causal conv over time, dilated by `self.dilation`:
     /// `out[t] = sum_k w[:, k] * x[t - (K - 1 - k) * dilation]`, with the
     /// history of earlier calls in front so chunked prefill matches one shot.
-    fn dilated_conv(&self, x: &Tensor, state: &mut PleState) -> Result<Tensor> {
+    fn dilated_conv(&self, x: &Tensor, history: &mut Option<Tensor>) -> Result<Tensor> {
         let (seq, wide) = x.dims2()?;
         let kernel = self.conv_weight.dim(1)?;
         let hist = (kernel - 1) * self.dilation;
-        let prev = match state.conv.take() {
+        let prev = match history.take() {
             Some(prev) => prev,
             None => Tensor::zeros((hist, wide), x.dtype(), x.device())?,
         };
@@ -645,7 +650,7 @@ impl PleLayer {
                 None => tap,
             });
         }
-        state.conv = Some(padded.narrow(0, seq, hist)?.contiguous()?);
+        *history = Some(padded.narrow(0, seq, hist)?.contiguous()?);
         out.ok_or_else(|| candle_core::Error::Msg("PLE conv kernel is empty".into()))
     }
 }

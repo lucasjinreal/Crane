@@ -205,17 +205,54 @@ impl DecoderLayer {
         rope: &Rope<'_>,
         cache: &mut LayerCache,
     ) -> Result<Tensor> {
+        let emb = self.ple_embed(tokens, streams.device(), cache)?;
+        self.forward_embedded(streams, emb.as_ref(), start, rope, cache)
+    }
+
+    fn is_linear(&self) -> bool {
+        matches!(self.mixer, TokenMixer::Linear { .. })
+    }
+
+    /// The host side of the layer: its PLE n-gram embeddings for `tokens`
+    /// (advancing the hash window), `None` without PLE.
+    fn ple_embed(
+        &self,
+        tokens: &[u32],
+        device: &Device,
+        cache: &mut LayerCache,
+    ) -> Result<Option<Tensor>> {
+        match (&self.ple, cache) {
+            (
+                Some(ple),
+                LayerCache::Linear {
+                    ple: Some(state), ..
+                },
+            ) => timed(Span::Ple, || ple.embed(state, tokens, device)).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::forward`] after [`Self::ple_embed`]: device work only, so a
+    /// single-token linear layer can be captured in a CUDA graph.
+    fn forward_embedded(
+        &self,
+        streams: &Tensor,
+        emb: Option<&Tensor>,
+        start: usize,
+        rope: &Rope<'_>,
+        cache: &mut LayerCache,
+    ) -> Result<Tensor> {
         let mut streams = streams.clone();
         if let (
             Some(ple),
+            Some(emb),
             LayerCache::Linear {
                 ple: Some(state), ..
             },
-        ) = (&self.ple, &mut *cache)
+        ) = (&self.ple, emb, &mut *cache)
         {
             streams = timed(Span::Ple, || -> Result<Tensor> {
-                let emb = ple.embed(state, tokens, streams.device())?;
-                let delta = ple.forward(&streams.squeeze(0)?, &emb, state)?;
+                let delta = ple.forward(&streams.squeeze(0)?, emb, &mut state.conv)?;
                 streams + delta.unsqueeze(0)?
             })?;
         }
@@ -316,6 +353,12 @@ pub struct Qwen4ExpTextModel {
     seen: usize,
     device: Device,
     dtype: DType,
+    /// Single-token CUDA graph per run of linear layers, keyed by the run's
+    /// first layer (`CRANE_QWEN4_CUDA_GRAPH=1`); `None` once capture failed.
+    /// Graphs hold no sequence state (see [`replay_linear_run`]), so resets
+    /// keep them. GDN env flags are read at capture, so they are frozen.
+    #[cfg(feature = "cuda")]
+    decode_graphs: std::collections::HashMap<usize, Option<crate::ops::cuda_graph::GraphPlan>>,
 }
 
 impl Qwen4ExpTextModel {
@@ -453,6 +496,8 @@ impl Qwen4ExpTextModel {
             seen: 0,
             device,
             dtype,
+            #[cfg(feature = "cuda")]
+            decode_graphs: std::collections::HashMap::new(),
         })
     }
 
@@ -546,14 +591,43 @@ impl Qwen4ExpTextModel {
             cos,
             sin,
         };
-        for (layer, cache) in self.layers.iter().zip(self.caches.iter_mut()) {
-            streams = layer.forward(&streams, tokens, start, &rope, cache)?;
+        // Decode is bound by kernel launches (~2.5k per token), so each run of
+        // linear layers replays as one CUDA graph; attention layers, whose
+        // caches grow every token, stay eager. The profiler times spans on the
+        // host, which a graph hides, so it turns graphs off.
+        #[cfg(feature = "cuda")]
+        let graphs = seq == 1
+            && self.device.is_cuda()
+            && !crate::utils::prof::enabled()
+            && std::env::var("CRANE_QWEN4_CUDA_GRAPH").is_ok_and(|v| v == "1");
+        let mut i = 0;
+        while i < self.layers.len() {
+            #[cfg(feature = "cuda")]
+            if graphs
+                && let Some((end, out)) = replay_linear_run(
+                    &self.layers,
+                    &mut self.caches,
+                    &mut self.decode_graphs,
+                    i,
+                    &streams,
+                    tokens,
+                    start,
+                    &rope,
+                )?
+            {
+                streams = out;
+                i = end;
+                continue;
+            }
+            streams =
+                self.layers[i].forward(&streams, tokens, start, &rope, &mut self.caches[i])?;
             // A prefill layer frees hundreds of MB of temporaries; on SYCL they
             // would otherwise sit in the backend's caches while the ~2 GB left
             // beside the weights runs out (see `release_cached_memory`).
             if seq > 1 {
                 crate::device::release_cached_memory(&self.device);
             }
+            i += 1;
         }
         self.seen += seq;
 
@@ -576,6 +650,137 @@ impl Qwen4ExpTextModel {
             }
         })
     }
+}
+
+/// Run the linear layers `start..end` (up to the next attention layer) for one
+/// token, as a CUDA graph captured on first use. The graph's inputs are the
+/// streams, each layer's GDN conv/recurrent state and, for a PLE layer, its
+/// n-gram embeddings (looked up on the host first) and conv history; its
+/// outputs are the new streams and states. `None` to run the layers eagerly:
+/// not the start of a linear run, a speculative checkpoint or serial pass
+/// pending, the prefill-to-decode conv-state cast still due, or no PLE history
+/// yet. Once the embeddings are looked up the run is done here, eagerly if
+/// capture failed, so the hash windows advance exactly once.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn replay_linear_run(
+    layers: &[DecoderLayer],
+    caches: &mut [LayerCache],
+    graphs: &mut std::collections::HashMap<usize, Option<crate::ops::cuda_graph::GraphPlan>>,
+    start: usize,
+    streams: &Tensor,
+    tokens: &[u32],
+    pos: usize,
+    rope: &Rope<'_>,
+) -> Result<Option<(usize, Tensor)>> {
+    if !layers[start].is_linear() || (start > 0 && layers[start - 1].is_linear()) {
+        return Ok(None);
+    }
+    let end = (start..layers.len())
+        .find(|&j| !layers[j].is_linear())
+        .unwrap_or(layers.len());
+    for cache in &caches[start..end] {
+        let LayerCache::Linear { gdn, ple } = cache else {
+            return Ok(None);
+        };
+        if gdn.checkpoint_at.is_some()
+            || gdn.prefer_serial
+            || gdn.conv_state.dtype() != streams.dtype()
+            || ple.as_ref().is_some_and(|p| p.conv.is_none())
+        {
+            return Ok(None);
+        }
+    }
+    let embs = (start..end)
+        .map(|j| layers[j].ple_embed(tokens, streams.device(), &mut caches[j]))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut inputs = vec![streams];
+    for (cache, emb) in caches[start..end].iter().zip(&embs) {
+        let LayerCache::Linear { gdn, ple } = cache else {
+            unreachable!("checked above")
+        };
+        inputs.extend([&gdn.conv_state, &gdn.recurrent_state]);
+        if let (Some(emb), Some(conv)) = (emb, ple.as_ref().and_then(|p| p.conv.as_ref())) {
+            inputs.extend([emb, conv]);
+        }
+    }
+    if let Some(Some(g)) = graphs.get(&start)
+        && !g.matches(&inputs)
+    {
+        graphs.remove(&start);
+    }
+    if !graphs.contains_key(&start) {
+        let run = &layers[start..end];
+        let templates = &caches[start..end];
+        // Safety: the captured layers' weights live as long as the model, and
+        // their single-token path reads no host values (the PLE lookup, the
+        // only one, is an input).
+        let plan = unsafe {
+            crate::ops::cuda_graph::GraphPlan::capture(&inputs, |v| {
+                let mut xs = v[0].clone();
+                let mut out = vec![];
+                let mut k = 1;
+                for (layer, template) in run.iter().zip(templates) {
+                    let LayerCache::Linear { gdn, ple } = template else {
+                        unreachable!("checked above")
+                    };
+                    let gdn = GdnLayerCache {
+                        conv_state: v[k].clone(),
+                        recurrent_state: v[k + 1].clone(),
+                        ..gdn.clone()
+                    };
+                    k += 2;
+                    let (emb, ple) = match ple {
+                        Some(state) => {
+                            let mut state = state.clone();
+                            state.conv = Some(v[k + 1].clone());
+                            k += 2;
+                            (Some(&v[k - 2]), Some(state))
+                        },
+                        None => (None, None),
+                    };
+                    let mut cache = LayerCache::Linear { gdn, ple };
+                    xs = layer.forward_embedded(&xs, emb, pos, rope, &mut cache)?;
+                    let LayerCache::Linear { gdn, ple } = cache else {
+                        unreachable!()
+                    };
+                    out.extend([gdn.conv_state, gdn.recurrent_state]);
+                    if let Some(conv) = ple.and_then(|p| p.conv) {
+                        out.push(conv);
+                    }
+                }
+                out.insert(0, xs);
+                Ok(out)
+            })
+        };
+        if let Err(e) = &plan {
+            eprintln!(
+                "[qwen4_exp] CUDA graph for layers {start}..{end} failed, running them eagerly: {e}"
+            );
+        }
+        graphs.insert(start, plan.ok());
+    }
+    let Some(Some(plan)) = graphs.get_mut(&start) else {
+        let mut xs = streams.clone();
+        for (j, emb) in (start..end).zip(&embs) {
+            xs = layers[j].forward_embedded(&xs, emb.as_ref(), pos, rope, &mut caches[j])?;
+        }
+        return Ok(Some((end, xs)));
+    };
+    let mut out = plan.replay(&inputs)?.into_iter();
+    let xs = out.next().expect("graph returns the streams");
+    for cache in &mut caches[start..end] {
+        let LayerCache::Linear { gdn, ple } = cache else {
+            unreachable!("checked above")
+        };
+        gdn.conv_state = out.next().expect("graph returns the conv state");
+        gdn.recurrent_state = out.next().expect("graph returns the recurrent state");
+        if let Some(state) = ple {
+            state.conv = out.next();
+        }
+    }
+    Ok(Some((end, xs)))
 }
 
 fn prefill_chunk() -> usize {
