@@ -327,6 +327,8 @@ impl Qwen4ExpTextModel {
     /// Returns an error if a weight is missing or has the wrong shape.
     pub fn load_hf(cfg: TextConfig, vb: &VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
+        // Single-stream model: see `disable_cuda_event_tracking`.
+        crate::utils::disable_cuda_event_tracking(&device);
         let dtype = vb.dtype();
         let lm = vb.pp("model");
         let embed = EmbeddingLayer::Dense(embedding(
@@ -370,6 +372,8 @@ impl Qwen4ExpTextModel {
     ///
     /// Returns an error if a shard, tensor or metadata key is missing.
     pub fn load_gguf(first_shard: &Path, device: &Device) -> Result<Self> {
+        // Single-stream model: see `disable_cuda_event_tracking`.
+        crate::utils::disable_cuda_event_tracking(device);
         let mmap = crate::quantized::gguf_file::mmap_gguf_file(first_shard)?;
         let (ct, extended) = crate::quantized::extended_gguf::read_content(mmap.as_ref())?;
         let cfg = TextConfig::from_gguf(&ct.metadata)?;

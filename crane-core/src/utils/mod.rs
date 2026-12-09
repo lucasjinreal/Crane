@@ -70,6 +70,24 @@ pub fn cuda_has_bf16(device: &Device) -> bool {
     }
 }
 
+/// Turn off candle's per-tensor CUDA event tracking (cudarc records and waits
+/// on an event around every tensor access, for multi-stream safety). A model
+/// that issues all its work on the device's single stream gets its ordering
+/// from the stream, so the events are pure overhead: thousands of driver calls
+/// per decoded token (~6.5k on Qwen4-35B-A3B). No-op off CUDA.
+pub fn disable_cuda_event_tracking(device: &Device) {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = device
+        && dev.is_event_tracking()
+    {
+        // Safety: callers issue all of the model's work on the device's single
+        // stream, so ordering is already guaranteed without events.
+        unsafe { dev.disable_event_tracking() };
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = device;
+}
+
 /// Adds ROCm/HIP and SYCL device detection to `Device`.
 pub trait DeviceExt {
     /// Returns `true` if this device is a ROCm/HIP device.

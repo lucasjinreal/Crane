@@ -58,6 +58,18 @@ impl QuantizedLinear {
                 None => Ok(out),
             };
         }
+        // Candle's CUDA MMVQ/MMQ kernels also take F16/BF16 activations (they
+        // quantize to q8_1 themselves and round the F32 result to the input
+        // dtype), so the round trip through F32 would be two extra launches
+        // per projection: ~850 per decoded token on Qwen4-35B-A3B.
+        #[cfg(feature = "cuda")]
+        if self.cuda_takes_half_input(xs) {
+            let out = self.matmul.forward(xs)?;
+            return match &self.bias {
+                Some(b) => out.broadcast_add(&b.to_dtype(input_dtype)?),
+                None => Ok(out),
+            };
+        }
         let xs_f32 = if input_dtype != DType::F32 {
             xs.to_dtype(DType::F32)?
         } else {
@@ -73,6 +85,37 @@ impl QuantizedLinear {
         } else {
             Ok(out)
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl QuantizedLinear {
+    /// Whether Candle (0.11) runs this matmul in one of its fast quantized
+    /// paths (`fast_mmvq`, `fast_mmq`) for a half-precision `xs`. Those paths
+    /// accept a contiguous rank-2/3 F16/BF16 input for these weight formats;
+    /// every other case reaches the legacy dequantize kernels, which take F32
+    /// only, so it must keep the cast.
+    fn cuda_takes_half_input(&self, xs: &Tensor) -> bool {
+        let QMatMul::QTensor(w) = &self.matmul else {
+            return false;
+        };
+        xs.device().is_cuda()
+            && matches!(xs.dtype(), DType::F16 | DType::BF16)
+            && matches!(xs.rank(), 2 | 3)
+            && xs.is_contiguous()
+            && matches!(
+                w.dtype(),
+                GgmlDType::Q4_0
+                    | GgmlDType::Q4_1
+                    | GgmlDType::Q5_0
+                    | GgmlDType::Q5_1
+                    | GgmlDType::Q8_0
+                    | GgmlDType::Q2K
+                    | GgmlDType::Q3K
+                    | GgmlDType::Q4K
+                    | GgmlDType::Q5K
+                    | GgmlDType::Q6K
+            )
     }
 }
 
@@ -374,6 +417,52 @@ pub fn quantize_linear_onto(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The half-precision fast path must equal the F32 round trip bit for bit,
+    /// for MMVQ (batch <= 8) and MMQ (larger batches) shapes.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA GPU"]
+    fn cuda_half_input_matches_f32_round_trip() {
+        let dev = Device::new_cuda(0).unwrap();
+        let mut dtypes = vec![DType::F16];
+        if crate::utils::cuda_has_bf16(&dev) {
+            dtypes.push(DType::BF16);
+        }
+        let (rows, k) = (384, 512);
+        let w = Tensor::randn(0f32, 0.05, (rows, k), &Device::Cpu).unwrap();
+        for wq in [GgmlDType::Q8_0, GgmlDType::Q4K, GgmlDType::Q6K] {
+            let qt = QTensor::quantize_onto(&w, wq, &dev).unwrap();
+            let layer = QuantizedLinear::new(QMatMul::from_arc(Arc::new(qt)).unwrap());
+            for &dt in &dtypes {
+                for tokens in [1, 3, 8, 9, 70] {
+                    let x = Tensor::randn(0f32, 1., (1, tokens, k), &dev)
+                        .unwrap()
+                        .to_dtype(dt)
+                        .unwrap();
+                    assert!(layer.cuda_takes_half_input(&x));
+                    let fast = layer.forward(&x).unwrap();
+                    let slow = layer
+                        .matmul
+                        .forward(&x.to_dtype(DType::F32).unwrap())
+                        .unwrap()
+                        .to_dtype(dt)
+                        .unwrap();
+                    assert_eq!(fast.dtype(), dt);
+                    let ne = fast
+                        .ne(&slow)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .sum_all()
+                        .unwrap()
+                        .to_scalar::<f32>()
+                        .unwrap();
+                    assert_eq!(ne, 0., "{wq:?} {dt:?} tokens={tokens}");
+                }
+            }
+        }
+    }
     use candle_core::Device;
 
     // A 4x2 weight and matching input whose dot products (4 * 300 * 300 =

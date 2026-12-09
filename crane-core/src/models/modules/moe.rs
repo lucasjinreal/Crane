@@ -444,12 +444,69 @@ impl PackedIQuantExperts {
                 );
             }
         }
+        #[cfg(feature = "cuda")]
+        if let Some(out) = self.grouped_forward(xs_f32, topk_ids, topk_weights, out_dtype)? {
+            return Ok(out);
+        }
         // Every routed expert of a token reads that token's row.
         let gate = self.gate.forward_indexed(xs_f32, &ids, top_k)?;
         let up = self.up.forward_indexed(xs_f32, &ids, top_k)?;
         let hidden = swiglu(&gate, &up)?;
         let down = self.down.forward_indexed(&hidden, &ids, 1)?;
         moe_combine(&down, None, topk_weights, out_dtype)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl PackedIQuantExperts {
+    /// Batches below the GEMM plan's threshold (decode, speculative verify
+    /// blocks) on CUDA, when [`crate::ops::moe_grouped`] decodes all three
+    /// types (k-quants and `IQ4_XS`): the pairs are bucketed by expert and
+    /// each used expert is read once for all its tokens, with int8
+    /// activations, as `SparseMoeBlock::grouped_forward` does for `QTensor`
+    /// experts. Six launches per layer, where `forward_indexed` takes one warp
+    /// per (pair, row) on float activations: on a V100 at Qwen4-35B-A3B shapes
+    /// (`IQ4_XS` gate/up, `Q5_K` down) 0.75 -> ~0.14 ms per layer for one
+    /// token. `None` when it does not apply (`CRANE_MOE_GROUPED=0` included).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a launch fails.
+    fn grouped_forward(
+        &self,
+        xs_f32: &Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        out_dtype: DType,
+    ) -> Result<Option<Tensor>> {
+        use crate::ops::moe_grouped::{
+            ExpertWeights, combine, enabled, group_pairs, grouped_matvec_gate_up_q8,
+            grouped_matvec_q8, quantize, supported_iquant, supports_width, swiglu_quantize,
+        };
+        let applies = xs_f32.device().is_cuda()
+            && enabled()
+            && [&self.gate, &self.up, &self.down]
+                .iter()
+                .all(|e| supported_iquant(e.ty()) && supports_width(e.cols()));
+        if !applies {
+            return Ok(None);
+        }
+        let top_k = topk_ids.dim(1)?;
+        let groups = group_pairs(topk_ids, self.gate.experts())?;
+        let gate_up = grouped_matvec_gate_up_q8(
+            &quantize(xs_f32)?,
+            &groups,
+            ExpertWeights::from_iquant(&self.gate)?,
+            ExpertWeights::from_iquant(&self.up)?,
+            top_k,
+        )?;
+        let down = grouped_matvec_q8(
+            &swiglu_quantize(&gate_up)?,
+            &groups,
+            ExpertWeights::from_iquant(&self.down)?,
+            1,
+        )?;
+        combine(&down, topk_weights, out_dtype).map(Some)
     }
 }
 
@@ -1031,11 +1088,8 @@ impl SparseMoeBlock {
     /// `Q5_K` / `Q6_K`, unless `CRANE_MOE_GROUPED=0`.
     #[cfg(feature = "cuda")]
     fn grouped_applies(gate_up_exps: &QTensor, down_exps: &QTensor) -> bool {
-        use crate::ops::moe_grouped::supported;
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var("CRANE_MOE_GROUPED").map_or(true, |v| v != "0"))
-            && supported(gate_up_exps.dtype())
-            && supported(down_exps.dtype())
+        use crate::ops::moe_grouped::{enabled, supported};
+        enabled() && supported(gate_up_exps.dtype()) && supported(down_exps.dtype())
     }
 
     /// The default side of [`Self::fused_forward`] on CUDA, for `Q4_K` /
@@ -1065,7 +1119,7 @@ impl SparseMoeBlock {
         original_dims: &[usize],
     ) -> Result<Option<Tensor>> {
         use crate::ops::moe_grouped::{
-            combine, group_pairs, grouped_matvec_q8, quantize, swiglu_quantize,
+            ExpertWeights, combine, group_pairs, grouped_matvec_q8, quantize, swiglu_quantize,
         };
         if !xs_f32.device().is_cuda() || !Self::grouped_applies(gate_up_exps, down_exps) {
             return Ok(None);
@@ -1078,11 +1132,16 @@ impl SparseMoeBlock {
             Ok::<_, candle_core::Error>((group_pairs(topk_ids, experts)?, quantize(xs_f32)?))
         })?;
         let gate_up = prof::timed(Span::MoeGateUp, || {
-            grouped_matvec_q8(&xs_q8, &groups, gate_up_exps, top_k)
+            grouped_matvec_q8(
+                &xs_q8,
+                &groups,
+                ExpertWeights::from_qtensor(gate_up_exps)?,
+                top_k,
+            )
         })?;
         let hidden = prof::timed(Span::MoeActivation, || swiglu_quantize(&gate_up))?;
         let down = prof::timed(Span::MoeDownProj, || {
-            grouped_matvec_q8(&hidden, &groups, down_exps, 1)
+            grouped_matvec_q8(&hidden, &groups, ExpertWeights::from_qtensor(down_exps)?, 1)
         })?;
         prof::timed(Span::MoeCombine, || {
             combine(&down, topk_weights, original_dtype)?
@@ -5849,6 +5908,63 @@ mod tests {
             println!(
                 "tokens {tokens:5}: packed {packed_ms:8.3} ms, fused_forward {fused_ms:8.3} ms, rel diff {:.4}",
                 diff / scale
+            );
+        }
+        Ok(())
+    }
+
+    /// The grouped path of [`PackedIQuantExperts`] (int8 activations) against
+    /// its per-pair `forward_indexed` path (float activations), with
+    /// Qwen4-35B-A3B's `IQ4_XS` gate/up and `Q5_K` down.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA GPU"]
+    fn cuda_packed_iquant_grouped_matches_indexed() -> Result<()> {
+        use crate::ops::fused_ops::moe_combine::moe_combine;
+        use crate::ops::fused_ops::swiglu::swiglu;
+        use crate::quantized::iquant::IQuantType;
+        use crate::quantized::test_util::random_blocks;
+
+        let device = Device::new_cuda(0)?;
+        let (experts, hidden, inter, top_k) = (32usize, 512usize, 256usize, 8usize);
+        let make = |ty: IQuantType, shape: [usize; 3], seed| {
+            let n: usize = shape.iter().product();
+            IQuantExperts::new(
+                ty,
+                random_blocks(ty, n / ty.block_size(), seed),
+                shape,
+                &device,
+            )
+        };
+        let packed = PackedIQuantExperts::new(
+            make(IQuantType::Iq4Xs, [experts, inter, hidden], 3)?,
+            make(IQuantType::Iq4Xs, [experts, inter, hidden], 5)?,
+            make(IQuantType::Q5K, [experts, hidden, inter], 7)?,
+        )?;
+        for tokens in [1usize, 2, 9] {
+            let xs = (Tensor::randn(0f32, 1.0, (tokens, hidden), &device)? * 0.01)?;
+            let ids: Vec<u32> = (0..tokens * top_k)
+                .map(|p| ((p * 7 + p / top_k * 3) % experts) as u32)
+                .collect();
+            let ids = Tensor::from_vec(ids, (tokens, top_k), &device)?;
+            let weights = Tensor::rand(0f32, 1.0, (tokens, top_k), &device)?;
+            let got = packed
+                .grouped_forward(&xs, &ids, &weights, DType::F32)?
+                .expect("grouped path applies");
+            let flat = ids.flatten_all()?;
+            let gate = packed.gate.forward_indexed(&xs, &flat, top_k)?;
+            let up = packed.up.forward_indexed(&xs, &flat, top_k)?;
+            let down = packed
+                .down
+                .forward_indexed(&swiglu(&gate, &up)?, &flat, 1)?;
+            let want = moe_combine(&down, None, &weights, DType::F32)?;
+            assert_eq!(got.dims(), want.dims());
+            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+            let err = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()? / scale;
+            println!("tokens {tokens}: grouped vs indexed rel err {err:.2e}");
+            assert!(
+                scale > 0.0 && err < 2e-2,
+                "tokens {tokens}: rel err {err:.2e}"
             );
         }
         Ok(())
