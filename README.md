@@ -813,6 +813,11 @@ current single-token rounding. Multi-token FLA arithmetic is unchanged.
 F32 activations, as in GGUF models on CUDA, use F32 builds of the same three
 kernels instead of the op-by-op path.
 
+GPUs without BF16 kernels (pre-sm_80, e.g. V100) compute these models in F16.
+The fused kernels have F16 builds and gate with either silu (Qwen 3.5) or
+sigmoid (Qwen4-Exp); for F16 the fused single-token decode is on by default
+(`CRANE_GDN_FUSED=0` turns it off) and matches the op-by-op path bit for bit.
+
 Tests: `cargo test -p crane-core --features cuda --test gdn_fused --test topk_rows -- --ignored`
 (legacy fused vs op chain, plus default FLA state/rollback/decode; use
 `--test-threads=1` for environment-switching tests), `--test dspark_drafter_parity` (vs PyTorch), and

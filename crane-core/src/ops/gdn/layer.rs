@@ -261,16 +261,23 @@ impl GatedDeltaNet {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let fused = {
             let device = conv1d_weight.device();
-            // CUDA's fused pass is bf16-only; Metal's runs in the model dtype.
+            // CUDA's fused pass runs in bf16, or in f16 for f16 models and on
+            // GPUs without bf16 kernels (pre-sm_80); Metal's runs in the model
+            // dtype.
             let act = if device.is_cuda() {
-                Some(DType::BF16)
+                let f16 =
+                    conv1d_weight.dtype() == DType::F16 || !crate::utils::cuda_has_bf16(device);
+                Some(if f16 { DType::F16 } else { DType::BF16 })
             } else if device.is_metal() {
                 Some(conv1d_weight.dtype())
             } else {
                 None
             };
+            // CUDA's kernels gate with silu or sigmoid, Metal's with silu.
+            let gate_fused =
+                norm.activation() == super::norm::GateActivation::Silu || device.is_cuda();
             match act {
-                Some(act) if norm.activation() == super::norm::GateActivation::Silu => {
+                Some(act) if gate_fused => {
                     let via = |t: &Tensor| t.to_dtype(act)?.to_dtype(DType::F32)?.contiguous();
                     #[cfg(feature = "cuda")]
                     let exact = |t: &Tensor| t.to_dtype(DType::F32)?.contiguous();
@@ -495,7 +502,7 @@ impl GatedDeltaNet {
         })
     }
 
-    /// The fused path on CUDA (BF16, or F32 single-token; decode opt-in),
+    /// The fused path on CUDA (BF16/F16, or F32 single-token; decode opt-in),
     /// any pass on Metal;
     /// `split` is the speculative-decoding checkpoint position
     /// (`0 < p < seq_len`).
@@ -581,6 +588,7 @@ impl GatedDeltaNet {
                     t0,
                     len,
                     h,
+                    self.norm.activation(),
                 )?;
             }
             let out = gf::post_out_tensor(out_buf, &x2, seq_len, h)?.reshape((
@@ -661,6 +669,7 @@ impl GatedDeltaNet {
                     t0,
                     len,
                     h,
+                    self.norm.activation(),
                 )
             })?;
         }

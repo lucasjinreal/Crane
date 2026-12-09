@@ -214,7 +214,8 @@ fn tri_inverse(kb: &Tensor, torch: bool) -> Result<Tensor> {
     ))
 }
 
-/// F32 rsqrt (kind 0) or stable softplus (kind 1), matching Torch math.
+/// F32 rsqrt (kind 0) or stable softplus (kind 1), matching Torch math; kinds
+/// 2 / 3 are the 128-wide L2 norm with squares rounded through BF16 / F16.
 pub fn float_math(xs: &Tensor, kind: i32) -> Result<Tensor> {
     let xs = xs.contiguous()?;
     let dev = xs.device().as_cuda_device()?.clone();
@@ -226,10 +227,10 @@ pub fn float_math(xs: &Tensor, kind: i32) -> Result<Tensor> {
     let input = slice.slice(layout.start_offset()..);
     let n = xs.elem_count() as u32;
     let out = unsafe { dev.alloc::<f32>(n as usize) }?;
-    let name = if kind == 2 {
-        "gdn_l2_bf16_128"
-    } else {
-        "gdn_float_math"
+    let name = match kind {
+        2 => "gdn_l2_bf16_128",
+        3 => "gdn_l2_f16_128",
+        _ => "gdn_float_math",
     };
     let func = dev.get_or_load_custom_func(name, MODULE_NAME, ptx::GDN)?;
     let mut builder = func.builder();
@@ -237,7 +238,7 @@ pub fn float_math(xs: &Tensor, kind: i32) -> Result<Tensor> {
     builder.arg(&out);
     builder.arg(&n);
     builder.arg(&kind);
-    let threads = if kind == 2 { n / 4 } else { n };
+    let threads = if matches!(kind, 2 | 3) { n / 4 } else { n };
     unsafe { builder.launch(LaunchConfig::for_num_elems(threads)) }.w()?;
     Ok(Tensor::from_storage(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev)),

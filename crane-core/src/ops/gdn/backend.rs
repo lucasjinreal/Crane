@@ -61,16 +61,15 @@ pub fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
 pub fn l2_norm_fused(x: &Tensor, alpha: &Tensor, eps: f64) -> Result<Tensor> {
     #[allow(clippy::cast_possible_truncation)]
     if matches!(x.dtype(), DType::BF16 | DType::F16) {
-        // Under CUDA BF16 autocast, the product rounds in BF16, while sum
+        // Under CUDA autocast the product rounds in the activation dtype
+        // (BF16, or F16 on GPUs without BF16) while the sum promotes to F32,
+        // so the normalization output stays F32. On CUDA a kernel keeps
+        // Torch's reduction order for 128-wide heads.
         #[cfg(feature = "cuda")]
-        if x.device().is_cuda()
-            && x.dtype() == DType::BF16
-            && x.dim(D::Minus1)? == 128
-            && eps == 1e-6
-        {
-            return super::cuda_backend::float_math(&x.to_dtype(DType::F32)?, 2);
+        if x.device().is_cuda() && x.dim(D::Minus1)? == 128 && eps == 1e-6 {
+            let kind = if x.dtype() == DType::BF16 { 2 } else { 3 };
+            return super::cuda_backend::float_math(&x.to_dtype(DType::F32)?, kind);
         }
-        // promotes to F32; the normalization output therefore stays F32.
         let sum = x
             .sqr()?
             .to_dtype(DType::F32)?
