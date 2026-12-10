@@ -18,6 +18,7 @@ thiserror = "2.0"
 nvml-wrapper = { version = "0.13", optional = true }
 
 crane-core = { version = "26.9.0", path = "../crane-core", default-features = false }
+image = "0.25"
 hound = "3"
 rubato = "5.0"
 audioadapter-buffers = "5.0"

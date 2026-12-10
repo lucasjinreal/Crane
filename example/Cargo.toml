@@ -118,6 +118,10 @@ name = "minicpmo_duplex_simple"
 path = "src/minicpmo_duplex_simple.rs"
 
 [[bin]]
+name = "sam_cli"
+path = "src/sam_cli.rs"
+
+[[bin]]
 name = "muscriptor_transcribe"
 path = "src/muscriptor_transcribe.rs"
 

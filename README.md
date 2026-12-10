@@ -46,6 +46,7 @@ A high-performance inference framework leveraging Rust's Candle for maximum spee
 - [x] 🎙️ [Voxtral-4B-TTS](https://arxiv.org/abs/2603.25551) (12.5Hz, 24kHz, autoregressive + flow-matching, 20 preset voices across 10 languages)
 - [x] 🎙️ KugelAudio (Qwen2-7B backbone + diffusion head, VibeVoice fine-tune, voice cloning; CPU/CUDA/Metal, `--quant q4_0` in-situ quantization for low-VRAM/low-RAM)
 - [x] 🎼 [MuScriptor](https://huggingface.co/MuScriptor) (small / medium / large — automatic music transcription, audio → multi-track MIDI)
+- [x] 👁️ **SAM 3** (text-prompted instance segmentation, image path — `sam_cli` + `crane::vision::PerceptionClient`, plain candle, CPU/CUDA/Metal)
 - [ ] ~~🎙️ TTS: [Spark-TTS](https://github.com/SparkAudio/Spark-TTS) | [Orpheus-TTS](https://github.com/canopyai/Orpheus-TTS) (WIP)~~
 
 
@@ -89,6 +90,7 @@ We include:
 
 ## 🔥 Updates
 
+- **`2026.12.10`**: 👁️ **SAM 3 support** — text-prompted instance segmentation, out of the box. Crane now runs the image path of [`facebook/sam3`](https://modelscope.cn/models/facebook/sam3) (ViT + FPN, CLIP text encoder, fusion encoder, DETR decoder, mask head) on CPU, CUDA and Metal — plain candle, no custom kernels. Weights download through ModelScope (`model.safetensors` + `tokenizer.json` only, `.pt` weights are never fetched). `sam_cli` takes an image + prompt and writes a mask overlay PNG immediately; `crane::vision::PerceptionClient` is the SDK entry point. On an RTX 5070 Ti: 862×608 image, `"a person"` → 6 instances (score 0.92–0.955) in ~1 s. See [the SAM 3 section](#sam-3-text-prompted-instance-segmentation) below.
 - **`2026.10.17`**: 👁️ **MiniCPM-V 4.7 (1B) support** (plus opt-in **DSpark speculative decoding**, `--dspark`: 2.2x on BF16, up to 5x on code/math, see below) — safetensors *and* llama.cpp GGUF (`MiniCPM-V-4_7-1B-*.gguf` + `mmproj-model-f16.gguf`, no `config.json`/`tokenizer.json` needed). Reuses the 4.6 vision tower and the Qwen 3.5 hybrid decoder; new is **canvas M-RoPE** (images are laid on a 2D canvas, thumbnail stretched over the slice grid — position ids match HF `get_rope_index` exactly) and the **`4x`** visual-token mode (skips the mid-ViT window merger). On `test_chart.png`, greedy output matches HF-f32 token-for-token in f32 (16x), and HF-bf16 in 4x/bf16; GGUF Q8_0 + mmproj tracks HF for the full 64 tokens in 4x. Text decode on an RTX 3090 (pp512, tg64, 1B): **~120 t/s BF16**, **~200 t/s Q8_0 / Q4_K_M** at 2–3 GiB VRAM. 🍎 **Also on Metal:** fused kernels for every Gated Delta Net pass (decode, verification, prefill) plus the drafter's top-k and Markov chain take plain decode on an M3 Pro from ~28 to **~90 tok/s** (1B Q8_0), and `--dspark` reaches **1.6x on code and 3.1x on math** on F16 weights, with output identical to plain greedy decoding. See [the MiniCPM-V section](#minicpm-v-46--47-vision-language) below.
 - **`2026.09.21`**: 🌳 **Heavyweight support for Bonsai 2 Ternary 27B!** Crane now loads Prism's PTQ1_0 (GGUF type 143) and PQ2_0 (type 142) files directly, auto-detects the ternary format, and routes only the affected weights through a modular `TernaryLinear` backend. Native CPU and CUDA kernels cover ternary matvec, normalized blockwise Hadamard transforms, and Qwen 3.5 GDN value-head regrouping; ordinary GGUF models continue through the existing Candle path. No Candle fork or dependency patch is required. The same GGUF works in `chat_cli` and the OpenAI/SGLang-compatible `crane-serve`.
 - **`2026.09.15`**: 🍎 **KugelAudio Metal support verified + Q4_0 in-situ quantization for low-VRAM/low-RAM.** Metal was already wired up at the device-selection level; added Metal-specific regression tests (conv tokenizer encoder/decoder, decoder backbone, diffusion head, DPM-Solver++ scheduler) confirming no CUDA-only code paths anywhere in the port. New `--quant q4_0` (any `GgmlDType`, or `CRANE_ISQ`) in-situ-quantizes the ~7B-parameter Qwen2 decoder's Q/K/V/O and MLP projections as they load — `quantize_linear_onto` reads each tensor from a CPU-scoped `VarBuilder` and quantizes it directly onto the target device, so the transient bf16/f16 weight never occupies target-device (GPU/unified) memory, only the much smaller quantized buffer does. `embed_tokens`/`lm_head` (untied, ~1 GB each in F16) stay dense — candle's `QTensor::quantize` on their 152064-row shape was observed to spike memory disproportionately. Covered by 32 unit tests (CPU + Metal, synthetic weights) including a numeric quantized-vs-unquantized sanity check; **loading the real ~18.7GB checkpoint end-to-end has not been verified on a memory-constrained machine** — see `example/kugelaudio_simple.rs`'s doc comment.
@@ -151,6 +153,24 @@ By simply run:
 
 ![Qwen3.8 27B support runing local with 16GB mem!](data/assets/qwen3.8-27b.png)
 
+
+
+**4. SAM 3 text-prompted instance segmentation**
+
+Pass an image + a concept and get boxes + masks (and a visualization PNG):
+
+```bash
+./target/release/sam_cli <IMAGE> --prompt "a person" --device cuda
+```
+
+<details><summary>full usage — CLI flag list and crane::vision::PerceptionClient SDK snippet</summary>
+
+See [the SAM 3 section](#sam-3-text-prompted-instance-segmentation) below and
+[data/docs/sam3.md](data/docs/sam3.md).
+</details>
+
+
+![](data/docs/assets/sam3-seg.png)
 
 
 **2. more to come**
@@ -938,6 +958,65 @@ See [`crane-core/src/models/muscriptor/README.md`](crane-core/src/models/muscrip
 for the architecture, tokenizer, and conditioning details, and what's
 still not implemented (classifier-free guidance, beam search, dedicated
 int8/int4 KV-cache quantization).
+
+### SAM 3 (text-prompted instance segmentation)
+
+[SAM 3](https://huggingface.co/facebook/sam3) (Segment Anything with Concepts) finds
+and segments **every instance of a concept** in an image — e.g. *"a person"*,
+*"a red car"* — and returns per-instance boxes and binary masks. Crane runs the
+**image path** on CPU, CUDA and Metal (plain candle, no custom kernels): ViT + FPN
+backbone (24² windows + 4 global layers, axial 2-D RoPE), CLIP text encoder, fusion
+encoder, DETR decoder, mask head.
+
+**Weights** (`facebook/sam3`, `model.safetensors` + `tokenizer.json`, ≈3.4 GB) download
+through **ModelScope** — the `.pt` weights in the repo are never fetched:
+
+```bash
+# needs the modelscope CLI:  pip install modelscope
+modelscope download facebook/sam3 --local_dir checkpoints/sam3 model.safetensors tokenizer.json
+```
+
+**Run:**
+
+```bash
+# CLI (release build)
+cargo run --release --features cuda -p crane-examples --bin sam_cli -- \
+  <IMAGE> --prompt "a person" --device cuda
+
+# or via a local checkpoint (default: checkpoints/sam3 if present, else a ModelScope download)
+./target/release/sam_cli photo.jpg --prompt "a red car" --model-path checkpoints/sam3
+```
+
+```
+SAM 3 segmentation of photo.jpg for "a person" on image 862x608 (0.9s)
+  [0] score=0.955  bbox=(64,384)-(165,498)
+  [1] score=0.930  bbox=(63,89)-(180,209)
+visualization saved to photo_sam.png
+```
+
+The CLI saves a mask overlay next to the input image (per-instance colors, 2px
+boxes, `--output` to override). **Crane SDK** (`crane::vision::PerceptionClient`):
+
+```rust
+use crane::common::config::{CommonConfig, DataType, DeviceConfig};
+use crane::llm::LlmModelType;
+use crane::vision::PerceptionClient;
+
+let config = CommonConfig {
+    model_path: "checkpoints/sam3".to_string(), // dir or .safetensors file
+    model_type: LlmModelType::Vision,
+    device: DeviceConfig::Cpu,                  // DeviceConfig::Cuda(0) on GPU
+    dtype: DataType::F32,                        // DataType::F16 on GPU
+    max_memory: None,
+};
+let client = PerceptionClient::new(config)?;
+let instances = client.segment_file("photo.jpg", "a person", 0.3)?;
+for inst in &instances { println!("{:.3}  {:?}", inst.score, inst.bbox); }
+```
+
+See [`data/docs/sam3.md`](data/docs/sam3.md) for the full CLI/SDK quick start,
+exemplar boxes ("find more things like this") and the download layout. Only the
+image path is implemented — no video tracking.
 
 Now you can run LLM extremly fast (about 6x faster than vanilla transformers on M1)!
 
