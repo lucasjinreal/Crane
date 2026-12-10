@@ -122,6 +122,10 @@ name = "sam_cli"
 path = "src/sam_cli.rs"
 
 [[bin]]
+name = "depth_cli"
+path = "src/depth_cli.rs"
+
+[[bin]]
 name = "muscriptor_transcribe"
 path = "src/muscriptor_transcribe.rs"
 

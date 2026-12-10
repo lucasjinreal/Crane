@@ -80,7 +80,7 @@ fn main() -> crane::common::CraneResult<()> {
         dtype: DataType::F32,
         max_memory: None,
     };
-    let client = PerceptionClient::new(config)?;
+    let client = PerceptionClient::sam3(config)?;
 
     // segment_file(): loads the image, encodes it once and segments with the prompt
     let instances = client.segment_file("photo.jpg", "a person", 0.3)?;

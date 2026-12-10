@@ -47,6 +47,7 @@ A high-performance inference framework leveraging Rust's Candle for maximum spee
 - [x] 🎙️ KugelAudio (Qwen2-7B backbone + diffusion head, VibeVoice fine-tune, voice cloning; CPU/CUDA/Metal, `--quant q4_0` in-situ quantization for low-VRAM/low-RAM)
 - [x] 🎼 [MuScriptor](https://huggingface.co/MuScriptor) (small / medium / large — automatic music transcription, audio → multi-track MIDI)
 - [x] 👁️ **SAM 3** (text-prompted instance segmentation, image path — `sam_cli` + `crane::vision::PerceptionClient`, plain candle, CPU/CUDA/Metal)
+- [x] 👁️ **Depth Anything 3** (monocular depth + confidence, `DA3-BASE` / `DA3-LARGE` — `depth_cli` + `crane::vision::PerceptionClient::depth_anything3`, plain candle, CPU/CUDA/Metal)
 - [ ] ~~🎙️ TTS: [Spark-TTS](https://github.com/SparkAudio/Spark-TTS) | [Orpheus-TTS](https://github.com/canopyai/Orpheus-TTS) (WIP)~~
 
 
@@ -91,6 +92,7 @@ We include:
 ## 🔥 Updates
 
 - **`2026.12.10`**: 👁️ **SAM 3 support** — text-prompted instance segmentation, out of the box. Crane now runs the image path of [`facebook/sam3`](https://modelscope.cn/models/facebook/sam3) (ViT + FPN, CLIP text encoder, fusion encoder, DETR decoder, mask head) on CPU, CUDA and Metal — plain candle, no custom kernels. Weights download through ModelScope (`model.safetensors` + `tokenizer.json` only, `.pt` weights are never fetched). `sam_cli` takes an image + prompt and writes a mask overlay PNG immediately; `crane::vision::PerceptionClient` is the SDK entry point. On an RTX 5070 Ti: 862×608 image, `"a person"` → 6 instances (score 0.92–0.955) in ~1 s. See [the SAM 3 section](#sam-3-text-prompted-instance-segmentation) below.
+- **`2026.12.10`**: 👁️ **Depth Anything 3 support** — monocular depth + confidence, out of the box. Crane now runs the image path of [`depth-anything/DA3-BASE`](https://huggingface.co/depth-anything/DA3-BASE) and the [`DA3-LARGE-1.1`](https://modelscope.cn/models/depth-anything/DA3-LARGE-1.1) mirror (ViT + DualDPT head, cv2-faithful upper-bound preprocessing) on CPU, CUDA and Metal — plain candle, same operator chain as the `depth-anything.cpp` reference. `depth_cli` colorizes the depth map; `crane::vision::PerceptionClient::depth_anything3` is the SDK entry point, sharing one unified `PerceptionClient` with SAM 3. See [the Depth Anything 3 section](#depth-anything-3-monocular-depth--confidence) below.
 - **`2026.10.17`**: 👁️ **MiniCPM-V 4.7 (1B) support** (plus opt-in **DSpark speculative decoding**, `--dspark`: 2.2x on BF16, up to 5x on code/math, see below) — safetensors *and* llama.cpp GGUF (`MiniCPM-V-4_7-1B-*.gguf` + `mmproj-model-f16.gguf`, no `config.json`/`tokenizer.json` needed). Reuses the 4.6 vision tower and the Qwen 3.5 hybrid decoder; new is **canvas M-RoPE** (images are laid on a 2D canvas, thumbnail stretched over the slice grid — position ids match HF `get_rope_index` exactly) and the **`4x`** visual-token mode (skips the mid-ViT window merger). On `test_chart.png`, greedy output matches HF-f32 token-for-token in f32 (16x), and HF-bf16 in 4x/bf16; GGUF Q8_0 + mmproj tracks HF for the full 64 tokens in 4x. Text decode on an RTX 3090 (pp512, tg64, 1B): **~120 t/s BF16**, **~200 t/s Q8_0 / Q4_K_M** at 2–3 GiB VRAM. 🍎 **Also on Metal:** fused kernels for every Gated Delta Net pass (decode, verification, prefill) plus the drafter's top-k and Markov chain take plain decode on an M3 Pro from ~28 to **~90 tok/s** (1B Q8_0), and `--dspark` reaches **1.6x on code and 3.1x on math** on F16 weights, with output identical to plain greedy decoding. See [the MiniCPM-V section](#minicpm-v-46--47-vision-language) below.
 - **`2026.09.21`**: 🌳 **Heavyweight support for Bonsai 2 Ternary 27B!** Crane now loads Prism's PTQ1_0 (GGUF type 143) and PQ2_0 (type 142) files directly, auto-detects the ternary format, and routes only the affected weights through a modular `TernaryLinear` backend. Native CPU and CUDA kernels cover ternary matvec, normalized blockwise Hadamard transforms, and Qwen 3.5 GDN value-head regrouping; ordinary GGUF models continue through the existing Candle path. No Candle fork or dependency patch is required. The same GGUF works in `chat_cli` and the OpenAI/SGLang-compatible `crane-serve`.
 - **`2026.09.15`**: 🍎 **KugelAudio Metal support verified + Q4_0 in-situ quantization for low-VRAM/low-RAM.** Metal was already wired up at the device-selection level; added Metal-specific regression tests (conv tokenizer encoder/decoder, decoder backbone, diffusion head, DPM-Solver++ scheduler) confirming no CUDA-only code paths anywhere in the port. New `--quant q4_0` (any `GgmlDType`, or `CRANE_ISQ`) in-situ-quantizes the ~7B-parameter Qwen2 decoder's Q/K/V/O and MLP projections as they load — `quantize_linear_onto` reads each tensor from a CPU-scoped `VarBuilder` and quantizes it directly onto the target device, so the transient bf16/f16 weight never occupies target-device (GPU/unified) memory, only the much smaller quantized buffer does. `embed_tokens`/`lm_head` (untied, ~1 GB each in F16) stay dense — candle's `QTensor::quantize` on their 152064-row shape was observed to spike memory disproportionately. Covered by 32 unit tests (CPU + Metal, synthetic weights) including a numeric quantized-vs-unquantized sanity check; **loading the real ~18.7GB checkpoint end-to-end has not been verified on a memory-constrained machine** — see `example/kugelaudio_simple.rs`'s doc comment.
@@ -171,6 +173,24 @@ See [the SAM 3 section](#sam-3-text-prompted-instance-segmentation) below and
 
 
 ![](data/docs/assets/sam3-seg.png)
+
+
+**5. Depth Anything 3 monocular depth**
+
+Pass an image and get a dense metric depth map (+ confidence), with turbo colorized output:
+
+```bash
+./target/release/depth_cli <IMAGE> --device cuda
+```
+
+![Example depth result on the mountains scene](data/docs/assets/depth-mountain.png)
+![Example depth result on the mountains scene](data/docs/assets/depth-street.png)
+
+<details><summary>full usage — CLI flag list and crane::vision::PerceptionClient::depth_anything3 SDK snippet</summary>
+
+See [the Depth Anything 3 section](#depth-anything-3-monocular-depth--confidence) below and
+[data/docs/depthanything3.md](data/docs/depthanything3.md).
+</details>
 
 
 **2. more to come**
@@ -1009,7 +1029,7 @@ let config = CommonConfig {
     dtype: DataType::F32,                        // DataType::F16 on GPU
     max_memory: None,
 };
-let client = PerceptionClient::new(config)?;
+let client = PerceptionClient::sam3(config)?;
 let instances = client.segment_file("photo.jpg", "a person", 0.3)?;
 for inst in &instances { println!("{:.3}  {:?}", inst.score, inst.bbox); }
 ```
@@ -1017,6 +1037,80 @@ for inst in &instances { println!("{:.3}  {:?}", inst.score, inst.bbox); }
 See [`data/docs/sam3.md`](data/docs/sam3.md) for the full CLI/SDK quick start,
 exemplar boxes ("find more things like this") and the download layout. Only the
 image path is implemented — no video tracking.
+
+### Depth Anything 3 (monocular depth + confidence)
+
+[Depth Anything 3](https://huggingface.co/depth-anything/DA3-BASE) predicts a
+dense **metric depth map** and per-pixel **confidence** from a single image — the
+monocular image path runs on CPU, CUDA and Metal (plain candle, no custom kernels).
+The backbone is a DINOv2-style ViT (RoPE, qk-norm, layer-scale, 24² windows + global
+layers) and the decoder is the DualDPT head; preprocessing is the cv2-faithful
+"upper_bound_resize" policy, matching the reference implementation operator for operator.
+
+**Weights** (`depth-anything/DA3-BASE`, `model.safetensors` + `config.json`, ≈0.5 GB)
+download via hf-hub through `from_pretrained` (or the CLI default), or via ModelScope:
+
+```bash
+# DA3-LARGE-1.1 (mirror on ModelScope)
+modelscope download depth-anything/DA3-LARGE-1.1 --local_dir checkpoints/depth-anything3
+```
+
+**Run:**
+
+```bash
+cargo run --release --features cuda -p crane-examples --bin depth_cli -- \
+  <IMAGE> --device cuda
+
+# or via a local checkpoint (default: checkpoints/depth-anything3 if present, else a downloads)
+./target/release/depth_cli photo.jpg --model-path checkpoints/depth-anything3
+```
+
+```
+Depth of photo.jpg (640x426 -> 504x336): 1.04s
+  depth: min=0.448  max=3.241  (m)
+  confidence: mean=1.940
+side-by-side (original | depth) saved to photo_depth.png
+```
+
+**Example — mountain road** ([data/images/mountains.jpg](data/images/mountains.jpg), 1024×680):
+
+![Side-by-side: original mountains road | turbo-colorized DA3-LARGE-1.1 depth map](data/docs/assets/depth-mountain.png)
+
+The capture above was run with `depth_cli data/images/mountains.jpg --device cuda --dtype f16` — the CLI renders the original (left) and the turbo-colorized depth map (right) side by side, upscaled to the same size so the two align. Foreground cliffs and rock faces come out near (dark blue, bottom right), the mid-ground road and ridgeline mid-ground ( cyan/yellow), and the fog-covered peaks/clouds far (light pink/orange). The heavily fogged scene compresses depth ranges, which is exactly what the model shows — actual stats from the run: min 0.765 m / max 10.080 m over 504×336.
+
+**Example — coffee shop** ([data/images/street.jpg](data/images/street.jpg), 1024×680):
+
+![Side-by-side: street coffee scene | turbo-colorized DA3-LARGE-1.1 depth map](data/docs/assets/depth-street.png)
+
+The coffee cup and table come out near (deep blue) and the blurred background far
+(yellow-orange) — the per-pixel confidence mean was 8.856.
+
+The CLI writes a side-by-side image (original left, turbo-colorized depth right, both at the original size) to `<img-stem>_depth.png` (`--output` to override), computed at the processed resolution (longest side = 504, rounded to a multiple of 14). **Crane SDK** (`crane::vision::PerceptionClient`, same unified
+client as SAM 3):
+
+```rust
+use crane::common::config::{CommonConfig, DataType, DeviceConfig};
+use crane::llm::LlmModelType;
+use crane::vision::PerceptionClient;
+
+let config = CommonConfig {
+    model_path: "checkpoints/depth-anything3".to_string(), // dir or .safetensors file
+    model_type: LlmModelType::Vision,
+    device: DeviceConfig::Cpu,                  // DeviceConfig::Cuda(0) on GPU
+    dtype: DataType::F32,                        // DataType::F16 on GPU
+    max_memory: None,
+};
+let client = PerceptionClient::depth_anything3(config)?;
+let out = client.depth_file("photo.jpg")?;
+println!("depth {:.3} .. {:.3} m ({}x{})",
+    out.depth.iter().cloned().fold(f32::MAX, f32::min),
+    out.depth.iter().cloned().fold(f32::MIN, f32::max),
+    out.out_w, out.out_h);
+```
+
+See [`data/docs/depthanything3.md`](data/docs/depthanything3.md) for the full CLI/SDK
+quick start and the geometry/rescaling notes. The CAM/pose, 3D-Gaussian and sky heads
+are intentionally not implemented.
 
 Now you can run LLM extremly fast (about 6x faster than vanilla transformers on M1)!
 

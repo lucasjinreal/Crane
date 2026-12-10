@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Downloading facebook/sam3 via modelscope (this can take a while; cached afterward)...");
     }
 
-    let client = PerceptionClient::new(config)?;
+    let client = PerceptionClient::sam3(config)?;
 
     let img = image::open(&args.image)
         .map_err(|e| format!("failed to open {}: {e}", args.image))?
