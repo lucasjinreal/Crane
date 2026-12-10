@@ -12,11 +12,10 @@
 //! (`Grouped`). Both layouts are supported; the dispatch is in
 //! [`GdnInputProjection::forward`].
 
-use candle_core::quantized::GgmlDType;
 use candle_core::{D, Module, Result, Tensor};
 use candle_nn::VarBuilder;
 
-use crate::ops::linear::{LinearLayer, linear_layer};
+use crate::ops::linear::{LinearLayer, QuantizationDType, linear_layer_with};
 
 /// Whether the source checkpoint stores projections as 4 separate matrices
 /// (`Split`, used by Qwen 3.5) or 2 fused matrices (`Grouped`).
@@ -80,11 +79,11 @@ impl GdnInputProjection {
         vb: &VarBuilder,
         dims: &super::config::GdnDims,
         kind: GdnInputProjectionKind,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         match kind {
             GdnInputProjectionKind::Grouped => {
-                let in_proj_qkvz = linear_layer(
+                let in_proj_qkvz = linear_layer_with(
                     dims.hidden_size,
                     dims.qkvz_out_dim(),
                     vb.pp("in_proj_qkvz"),
@@ -92,7 +91,7 @@ impl GdnInputProjection {
                 )?;
                 // The fused B/A matrix is tiny and feeds the numerically
                 // sensitive β/decay path — never quantized (same as `Split`).
-                let in_proj_ba = linear_layer(
+                let in_proj_ba = linear_layer_with(
                     dims.hidden_size,
                     dims.ba_out_dim(),
                     vb.pp("in_proj_ba"),
@@ -104,16 +103,28 @@ impl GdnInputProjection {
                 })
             },
             GdnInputProjectionKind::Split => {
-                let in_proj_qkv =
-                    linear_layer(dims.hidden_size, dims.conv_dim, vb.pp("in_proj_qkv"), quant)?;
+                let in_proj_qkv = linear_layer_with(
+                    dims.hidden_size,
+                    dims.conv_dim,
+                    vb.pp("in_proj_qkv"),
+                    quant,
+                )?;
                 let in_proj_z =
-                    linear_layer(dims.hidden_size, dims.value_dim, vb.pp("in_proj_z"), quant)?;
+                    linear_layer_with(dims.hidden_size, dims.value_dim, vb.pp("in_proj_z"), quant)?;
                 // B and A are tiny (`hidden → num_v_heads`) and feed the
                 // numerically sensitive β/decay path — never quantized.
-                let in_proj_b =
-                    linear_layer(dims.hidden_size, dims.num_v_heads, vb.pp("in_proj_b"), None)?;
-                let in_proj_a =
-                    linear_layer(dims.hidden_size, dims.num_v_heads, vb.pp("in_proj_a"), None)?;
+                let in_proj_b = linear_layer_with(
+                    dims.hidden_size,
+                    dims.num_v_heads,
+                    vb.pp("in_proj_b"),
+                    None,
+                )?;
+                let in_proj_a = linear_layer_with(
+                    dims.hidden_size,
+                    dims.num_v_heads,
+                    vb.pp("in_proj_a"),
+                    None,
+                )?;
                 Ok(Self::Split {
                     in_proj_qkv,
                     in_proj_z,
@@ -155,15 +166,18 @@ impl GdnInputProjection {
                 in_proj_z,
                 in_proj_b,
                 in_proj_a,
-            } => GdnProjection::from_split(
-                &in_proj_qkv.forward(x)?,
-                &in_proj_z.forward(x)?,
-                &in_proj_b.forward(x)?,
-                &in_proj_a.forward(x)?,
-                dims,
-                batch_size,
-                seq_len,
-            ),
+            } => {
+                let (qkv, z) = LinearLayer::forward_pair(in_proj_qkv, in_proj_z, x)?;
+                GdnProjection::from_split(
+                    &qkv,
+                    &z,
+                    &in_proj_b.forward(x)?,
+                    &in_proj_a.forward(x)?,
+                    dims,
+                    batch_size,
+                    seq_len,
+                )
+            },
             Self::Fused(groups) => {
                 let mut parts: [Option<Tensor>; 4] = Default::default();
                 for (layer, group) in groups {

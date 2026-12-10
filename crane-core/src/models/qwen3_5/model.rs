@@ -4,11 +4,10 @@
 use std::io::Write;
 
 use anyhow::{Context, Error as E, Result};
-use candle_core::quantized::GgmlDType;
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::{Linear, VarBuilder, embedding};
 
-use crate::ops::linear::{LinearLayer, parse_ggml_dtype, quantize_linear};
+use crate::ops::linear::{LinearLayer, QuantizationDType, parse_quant_dtype, quantize_linear_with};
 use crate::quantized::gguf_metadata::GgufMetadata;
 use crate::utils::DeviceExt;
 // TODO(candle-transformers-removal): Generation helpers only; see CANDLE_TRANSFORMERS.md.
@@ -83,7 +82,7 @@ impl Qwen3_5TextModel {
         vb: &VarBuilder,
         device: &Device,
         dtype: DType,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         disable_cuda_event_tracking(device);
         let text_cfg = cfg.text().clone();
@@ -156,7 +155,7 @@ impl Qwen3_5TextModel {
         // table must stay resident for lookups, so the quantized copy is pure
         // overhead. Quantize only a dedicated (untied) output projection.
         let lm_head = match quant {
-            Some(dt) if !is_tied => quantize_linear(Linear::new(lm_head_raw, None), dt)?,
+            Some(dt) if !is_tied => quantize_linear_with(Linear::new(lm_head_raw, None), dt)?,
             _ => {
                 // Pre-store in F32 only when the compute dtype is F16: at
                 // this model's 248k vocab, raw logits overflow F16's 65504
@@ -573,6 +572,49 @@ impl Qwen3_5TextModel {
             rot_dim: self.rotary.rot_dim(),
         };
         self.run_layers(xs, rope, attention_mask)
+    }
+
+    /// Embed `input_ids` `[B, S]` and run every decoder layer, returning each
+    /// layer's pre-final-norm hidden state `[B, S, hidden_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if embedding, masking, or any decoder layer fails.
+    pub fn forward_layer_hidden_states(
+        &mut self,
+        input_ids: &Tensor,
+        start_pos: usize,
+    ) -> Result<Vec<Tensor>> {
+        let (_b, seq_len) = input_ids.dims2()?;
+        let mask = if seq_len > 1 {
+            Some(super::prefill::causal_mask(
+                seq_len,
+                start_pos,
+                self.device(),
+                self.attention_dtype(),
+            )?)
+        } else {
+            None
+        };
+        let mut xs = self.embed_tokens.forward(input_ids)?;
+        if seq_len > 1 && xs.dtype() != self.attention_dtype() {
+            xs = xs.to_dtype(self.attention_dtype())?;
+        }
+        let (cos, sin) = self.rotary.cos_sin(start_pos, seq_len)?;
+        let rope = RopeSlice {
+            cos: &cos,
+            sin: &sin,
+            rot_dim: self.rotary.rot_dim(),
+        };
+        let mut hidden_states = Vec::with_capacity(self.layers.len());
+        for i in 0..self.layers.len() {
+            let layer = &self.layers[i];
+            let gdn_slot = self.gdn_caches[i].as_mut();
+            let attn_slot = self.attn_caches[i].as_mut();
+            xs = layer.forward(&xs, rope, mask.as_ref(), gdn_slot, attn_slot)?;
+            hidden_states.push(xs.clone());
+        }
+        Ok(hidden_states)
     }
 
     /// Forward pass with **pre-computed hidden states** (vision path).
@@ -994,14 +1036,14 @@ pub struct Model {
     inner: Qwen3_5TextModel,
 }
 
-/// Read the in-situ quantization level from `CRANE_ISQ` (e.g. `q4k`, `q8_0`).
+/// Read the in-situ quantization level from `CRANE_ISQ` (e.g. `mxfp8`, `q4k`, `q8_0`).
 /// Invalid values abort with a clear message rather than silently loading fp.
-fn isq_from_env() -> Option<GgmlDType> {
+fn isq_from_env() -> Option<QuantizationDType> {
     let name = std::env::var("CRANE_ISQ").ok()?;
     if name.trim().is_empty() {
         return None;
     }
-    match parse_ggml_dtype(&name) {
+    match parse_quant_dtype(&name) {
         Ok(dt) => Some(dt),
         Err(e) => panic!("invalid CRANE_ISQ: {e}"),
     }
@@ -1044,7 +1086,7 @@ impl Model {
         device: &Device,
         dtype: &DType,
         format: ModelFormat,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         let format = match format {
             ModelFormat::Auto => {
@@ -1132,7 +1174,7 @@ impl Model {
         model_path: &str,
         device: &Device,
         dtype: DType,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         // When ISQ is requested, memory is the caller's priority: on Metal,
         // keep the non-quantized side tensors (embedding, norms, conv) in F16
@@ -1201,6 +1243,21 @@ impl Model {
     pub fn forward_step(&mut self, input_ids: &[u32], start_pos: usize) -> Result<Tensor> {
         let input = Tensor::new(input_ids, &self.device)?.unsqueeze(0)?;
         self.inner.forward(&input, start_pos, None)
+    }
+
+    /// Run every decoder layer on `input_ids`, returning each layer's hidden
+    /// state `[1, S, hidden_size]` (`len() == self.num_layers()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the forward pass fails.
+    pub fn forward_layer_hidden_states(
+        &mut self,
+        input_ids: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<Tensor>> {
+        let input = Tensor::new(input_ids, &self.device)?.unsqueeze(0)?;
+        self.inner.forward_layer_hidden_states(&input, start_pos)
     }
 
     /// Reset all per-layer GDN and attention caches (between unrelated

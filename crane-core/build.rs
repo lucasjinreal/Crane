@@ -82,11 +82,36 @@ fn main() {
             .expect("failed to generate Crane's vendored ONNX protobuf bindings");
     }
 
+    println!("cargo::rustc-check-cfg=cfg(has_cublaslt_mxfp8)");
+
     // Only compile CUDA kernels when the cuda feature is enabled.
     #[cfg(feature = "cuda")]
     {
         use std::env;
         use std::path::PathBuf;
+        use std::process::Command;
+
+        println!("cargo::rerun-if-env-changed=CUDARC_CUDA_VERSION");
+        let cuda_version: Option<(u32, u32)> = env::var("CUDARC_CUDA_VERSION")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| (v / 1000, (v % 1000) / 10))
+            .or_else(|| {
+                let output = Command::new("nvcc").arg("--version").output().ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                stdout.lines().find_map(|line| {
+                    let rest = line.split("release ").nth(1)?;
+                    let ver = rest.split(',').next()?.trim();
+                    let (maj, min) = ver.split_once('.')?;
+                    Some((maj.parse().ok()?, min.parse().ok()?))
+                })
+            });
+        if matches!(cuda_version, Some((major, minor)) if (major, minor) >= (12, 8)) {
+            println!("cargo::rustc-cfg=has_cublaslt_mxfp8");
+        }
 
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 

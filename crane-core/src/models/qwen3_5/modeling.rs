@@ -14,13 +14,12 @@
 //! Per-layer GDN state is held by [`super::Qwen3_5TextModel`] (not by the
 //! layer), so that continuous-batching can save/restore state per request.
 
-use candle_core::quantized::GgmlDType;
 use candle_core::{D, DType, Device, Module, Result, Tensor};
 use candle_nn::VarBuilder;
 use std::io::{Read, Seek};
 
 use crate::models::modules::moe::{MlpOrMoe, SparseMoeBlock};
-use crate::ops::linear::{LinearLayer, linear_layer};
+use crate::ops::linear::{LinearLayer, QuantizationDType, linear_layer_with};
 use crate::quantized::gguf_file::Gguf;
 
 // ── Qwen 3.5 RMSNorm (unit-offset) ───────────────────────────────────────
@@ -473,7 +472,11 @@ impl FullAttention {
     /// # Errors
     ///
     /// Returns an error if a required weight tensor is missing or has an unexpected shape.
-    pub fn load(cfg: &TextConfig, vb: &VarBuilder, quant: Option<GgmlDType>) -> Result<Self> {
+    pub fn load(
+        cfg: &TextConfig,
+        vb: &VarBuilder,
+        quant: Option<QuantizationDType>,
+    ) -> Result<Self> {
         Self::load_dims(AttentionDims::from(cfg), cfg.hidden_size, vb, quant)
     }
 
@@ -487,7 +490,7 @@ impl FullAttention {
         dims: AttentionDims,
         hidden_size: usize,
         vb: &VarBuilder,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         let AttentionDims {
             num_heads,
@@ -501,10 +504,12 @@ impl FullAttention {
         } else {
             num_heads * head_dim
         };
-        let q_proj = linear_layer(hidden_size, q_out, vb.pp("q_proj"), quant)?;
-        let k_proj = linear_layer(hidden_size, num_kv_heads * head_dim, vb.pp("k_proj"), quant)?;
-        let v_proj = linear_layer(hidden_size, num_kv_heads * head_dim, vb.pp("v_proj"), quant)?;
-        let o_proj = linear_layer(num_heads * head_dim, hidden_size, vb.pp("o_proj"), quant)?;
+        let q_proj = linear_layer_with(hidden_size, q_out, vb.pp("q_proj"), quant)?;
+        let k_proj =
+            linear_layer_with(hidden_size, num_kv_heads * head_dim, vb.pp("k_proj"), quant)?;
+        let v_proj =
+            linear_layer_with(hidden_size, num_kv_heads * head_dim, vb.pp("v_proj"), quant)?;
+        let o_proj = linear_layer_with(num_heads * head_dim, hidden_size, vb.pp("o_proj"), quant)?;
         let q_norm = Qwen35RmsNorm::load(head_dim, rms_norm_eps, &vb.pp("q_norm"))?;
         let k_norm = Qwen35RmsNorm::load(head_dim, rms_norm_eps, &vb.pp("k_norm"))?;
 
@@ -605,11 +610,8 @@ impl FullAttention {
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _) = x.dims3()?;
 
-        let q_out = self.q_proj.forward(x)?;
-        let k_proj_out = self.k_proj.forward(x)?;
-        let v_proj_out = self.v_proj.forward(x)?;
-        let k = k_proj_out;
-        let v = v_proj_out;
+        let (q_out, k, v) =
+            LinearLayer::forward_triple(&self.q_proj, &self.k_proj, &self.v_proj, x)?;
 
         let (q, gate) = if self.has_output_gate {
             // HF splits `[query | gate]` PER HEAD, not on the flat axis:
@@ -886,20 +888,24 @@ impl Mlp {
     /// # Errors
     ///
     /// Returns an error if a required weight tensor is missing or has an unexpected shape.
-    pub fn load(cfg: &TextConfig, vb: &VarBuilder, quant: Option<GgmlDType>) -> Result<Self> {
-        let gate = linear_layer(
+    pub fn load(
+        cfg: &TextConfig,
+        vb: &VarBuilder,
+        quant: Option<QuantizationDType>,
+    ) -> Result<Self> {
+        let gate = linear_layer_with(
             cfg.hidden_size,
             cfg.intermediate_size,
             vb.pp("gate_proj"),
             quant,
         )?;
-        let up = linear_layer(
+        let up = linear_layer_with(
             cfg.hidden_size,
             cfg.intermediate_size,
             vb.pp("up_proj"),
             quant,
         )?;
-        let down = linear_layer(
+        let down = linear_layer_with(
             cfg.intermediate_size,
             cfg.hidden_size,
             vb.pp("down_proj"),
@@ -924,8 +930,7 @@ impl Mlp {
 
 impl Module for Mlp {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate.forward(x)?;
-        let up = self.up.forward(x)?;
+        let (gate, up) = LinearLayer::forward_pair(&self.gate, &self.up, x)?;
         let h = if matches!(gate.dtype(), DType::BF16 | DType::F16) {
             crate::ops::float_math::swiglu_low_precision(&gate, &up)?
         } else {
@@ -977,7 +982,7 @@ impl DecoderLayer {
         layer_idx: usize,
         layer_type: LayerType,
         vb: VarBuilder,
-        quant: Option<GgmlDType>,
+        quant: Option<QuantizationDType>,
     ) -> Result<Self> {
         let input_layernorm =
             Qwen35RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, &vb.pp("input_layernorm"))?;

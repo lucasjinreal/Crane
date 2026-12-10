@@ -614,7 +614,7 @@ impl Qwen3_5Backend {
         device: &Device,
         dtype: &DType,
         format: crane_core::models::qwen3_5::ModelFormat,
-        quant: Option<crane_core::GgmlDType>,
+        quant: Option<crane_core::ops::QuantizationDType>,
     ) -> Result<Self> {
         let model = match quant {
             Some(dt) => crane_core::models::qwen3_5::Model::new_with_options(
