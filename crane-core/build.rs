@@ -28,13 +28,25 @@ fn main() {
     {
         use std::path::PathBuf;
         let headers = std::env::var_os("CRANE_FLASH_ATTN_HEADERS").map(PathBuf::from).unwrap_or_else(|| {
+            // Both the Rust dependency and the CUDA headers must use the same exact pin.
+            let version = include_str!("Cargo.toml")
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(key, _)| key.trim() == "candle-flash-attn")
+                .and_then(|(_, dependency)| dependency.split_once("version"))
+                .and_then(|(_, field)| field.trim_start().strip_prefix('='))
+                .and_then(|value| value.trim_start().strip_prefix("\"="))
+                .and_then(|value| value.split_once('"'))
+                .map(|(version, _)| version)
+                .expect("candle-flash-attn must have an exact version pin in Cargo.toml");
+            let package = format!("candle-flash-attn-{version}");
             let cargo_cache = std::env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or_else(|| {
                 PathBuf::from(std::env::var_os("HOME").expect("HOME or CARGO_HOME required")).join(".cargo")
             });
             std::fs::read_dir(cargo_cache.join("registry/src")).expect("Cargo registry source directory")
-                .filter_map(|entry|entry.ok().map(|e|e.path().join("candle-flash-attn-0.11.0/kernels")))
+                .filter_map(|entry| entry.ok().map(|e| e.path().join(&package).join("kernels")))
                 .find(|path|path.join("flash_fwd_launch_template.h").is_file())
-                .expect("unmodified candle-flash-attn 0.11.0 headers; or set CRANE_FLASH_ATTN_HEADERS")
+                .unwrap_or_else(|| panic!("cannot find {package} headers; set CRANE_FLASH_ATTN_HEADERS to its kernels directory"))
         });
         println!("cargo::rerun-if-env-changed=CRANE_FLASH_ATTN_HEADERS");
         println!("cargo::rerun-if-changed=kernels/cuda/flash_attention/");
