@@ -302,13 +302,19 @@ extern "C" int crane_atan2_sycl(void *queue, int dtype, const void *y, const voi
 // y[row(t, k), h]`, with `row(t, k) = rows[t * K + k]`, or `t * K + k` when
 // `rows` is null. `y` is f32 (`y_f16 == 0`) or f16; `out` likewise by
 // `out_f16`. The sum runs over `k` in order, in f32, as the op chain it
-// replaces does. Returns 0 on success, 1 on a SYCL error.
+// replaces does. With `shared` non-null (`[tokens, H]` in the out dtype),
+// the gated shared expert is added too: `out + shared * sigmoid(logit[t *
+// logit_stride])`, rounding to the out dtype after each step as the separate
+// cast, sigmoid, multiply and add did. Returns 0 on success, 1 on a SYCL
+// error.
 extern "C" int crane_moe_combine_sycl(void *queue, const void *y, int y_f16, const uint32_t *rows,
                                       const float *w, void *out, int out_f16, int tokens, int K,
-                                      int H) {
+                                      int H, const void *shared, const float *logit,
+                                      int logit_stride) {
   try {
     auto &q = *static_cast<sycl::queue *>(queue);
     auto run = [&]<typename Y, typename O>(const Y *yp, O *op) {
+      const O *sp = static_cast<const O *>(shared);
       q.parallel_for(sycl::range<2>(size_t(tokens), size_t(H)), [=](sycl::id<2> id) {
         const size_t t = id[0], h = id[1];
         float acc = 0.f;
@@ -317,7 +323,15 @@ extern "C" int crane_moe_combine_sycl(void *queue, const void *y, int y_f16, con
           const size_t r = rows ? size_t(rows[p]) : p;
           acc += w[p] * static_cast<float>(yp[r * size_t(H) + h]);
         }
-        op[t * size_t(H) + h] = static_cast<O>(acc);
+        O routed = static_cast<O>(acc);
+        if (sp != nullptr) {
+          const O l = static_cast<O>(logit[t * size_t(logit_stride)]);
+          const O g = static_cast<O>(1.f / (1.f + sycl::exp(-static_cast<float>(l))));
+          const O m = static_cast<O>(static_cast<float>(sp[t * size_t(H) + h]) *
+                                     static_cast<float>(g));
+          routed = static_cast<O>(static_cast<float>(routed) + static_cast<float>(m));
+        }
+        op[t * size_t(H) + h] = routed;
       });
     };
     using half = sycl::half;

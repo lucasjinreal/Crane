@@ -270,10 +270,9 @@ impl DecoderLayer {
             })?,
             _ => bail!("layer cache does not match the layer type"),
         };
-        let (x, streams, inject) = timed(Span::Resid, || -> Result<_> {
-            let streams = combine(&streams, &out, &injection(inject)?)?;
-            let (x, inject) = self.ffn_mixer.mix(&streams)?;
-            Ok((x, streams, inject))
+        let (streams, x, inject) = timed(Span::Resid, || {
+            self.ffn_mixer
+                .combine_mix(&streams, &out, &injection(inject)?)
         })?;
         let out = timed(Span::Mlp, || self.moe.forward(&x))?;
         timed(Span::Resid, || combine(&streams, &out, &injection(inject)?))
@@ -294,6 +293,27 @@ fn indexed_attention(
 ) -> Result<Tensor> {
     let seq = x.dim(1)?;
     let rot_dim = rope.rotary.rot_dim();
+    #[cfg(all(feature = "sycl", not(any(feature = "cuda", feature = "rocm"))))]
+    if seq == 1 && x.device().is_sycl() {
+        // One token: the mask (only past the budget) and two fused kernels.
+        let mask = indexer.select_one(&x.squeeze(0)?, &rope.cos, &rope.sin, rot_dim, idx_cache)?;
+        let cos = rope.cos.narrow(0, start, 1)?;
+        let sin = rope.sin.narrow(0, start, 1)?;
+        let slice = RopeSlice {
+            cos: &cos,
+            sin: &sin,
+            rot_dim,
+        };
+        if let Some(out) = attn.forward_decode_sycl(x, slice, mask.as_ref(), kv)? {
+            return Ok(out);
+        }
+        let mask = match mask {
+            Some(m) => m,
+            None => Tensor::zeros((1, start + 1), DType::F32, x.device())?,
+        };
+        let mask = mask.to_dtype(x.dtype())?.unsqueeze(0)?.unsqueeze(0)?;
+        return attn.forward(x, slice, Some(&mask), Some(kv));
+    }
     let slice = attn_query_slice(attn.num_heads(), start + seq);
     let mut outs = Vec::with_capacity(seq.div_ceil(slice));
     let mut offset = 0;

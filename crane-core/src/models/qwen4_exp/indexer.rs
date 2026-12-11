@@ -16,18 +16,45 @@ use crate::ops::fused_ops::qsa_mask::qsa_block_mask;
 use crate::ops::linear::LinearLayer;
 use crate::quantized::gguf_file::Gguf;
 
+/// Headroom (in tokens) added when the key store grows.
+const ROOM: usize = 256;
+
 /// Per-sequence indexer cache: the raw (un-normalized, un-rotated) key of
-/// every token seen so far, `[tokens, head_dim]`.
+/// every token seen so far, rows `0..len` of a `[capacity, head_dim]` store
+/// that grows with headroom, so a decode step writes one row instead of
+/// copying them all.
 #[derive(Default)]
 pub struct IndexerCache {
-    keys: Option<Tensor>,
+    store: Option<Tensor>,
+    len: usize,
 }
 
 impl IndexerCache {
     /// Cached tokens.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.keys.as_ref().map_or(0, |k| k.dim(0).unwrap_or(0))
+        self.len
+    }
+
+    /// Append `new` `[tokens, head_dim]` and return every cached key.
+    fn append(&mut self, new: &Tensor) -> Result<Tensor> {
+        let (add, width) = new.dims2()?;
+        let total = self.len + add;
+        let store = match self.store.take() {
+            Some(store) if store.dim(0)? >= total => store,
+            old => {
+                let grown = Tensor::zeros((total + ROOM, width), new.dtype(), new.device())?;
+                if let Some(old) = old.filter(|_| self.len > 0) {
+                    grown.slice_set(&old.narrow(0, 0, self.len)?, 0, 0)?;
+                }
+                grown
+            },
+        };
+        store.slice_set(&new.contiguous()?, 0, self.len)?;
+        self.len = total;
+        let keys = store.narrow(0, 0, total)?;
+        self.store = Some(store);
+        Ok(keys)
     }
 
     #[must_use]
@@ -126,6 +153,63 @@ impl QsaIndexer {
         rot_dim: usize,
         cache: &mut IndexerCache,
     ) -> Result<Tensor> {
+        let start = cache.len();
+        let scores = self.scores(x, cos, sin, rot_dim, cache)?;
+        let IndexerConfig {
+            budget,
+            compress_ratio: ratio,
+            ..
+        } = self.cfg;
+        // Top-k over the scores stays on the device where a kernel exists.
+        qsa_block_mask(
+            scores.as_ref(),
+            x.dim(0)?,
+            start,
+            ratio,
+            budget / ratio,
+            x.device(),
+        )
+    }
+
+    /// [`Self::select`] for a single query (`x` is `[1, hidden]`), whose
+    /// mask has no causal part: `None` while every cached cell is within the
+    /// budget, so the caller can attend to all of them unmasked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shapes disagree or a tensor op fails.
+    pub fn select_one(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        rot_dim: usize,
+        cache: &mut IndexerCache,
+    ) -> Result<Option<Tensor>> {
+        if x.dim(0)? != 1 {
+            bail!("select_one takes one query, got {}", x.dim(0)?)
+        }
+        let start = cache.len();
+        let IndexerConfig {
+            budget,
+            compress_ratio: ratio,
+            ..
+        } = self.cfg;
+        self.scores(x, cos, sin, rot_dim, cache)?
+            .map(|s| qsa_block_mask(Some(&s), 1, start, ratio, budget / ratio, x.device()))
+            .transpose()
+    }
+
+    /// Cache `x`'s keys and score the complete blocks for each query
+    /// (`[seq, blocks]` F32), or `None` while they all fit the budget.
+    fn scores(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        rot_dim: usize,
+        cache: &mut IndexerCache,
+    ) -> Result<Option<Tensor>> {
         let IndexerConfig {
             n_heads,
             head_dim,
@@ -139,12 +223,7 @@ impl QsaIndexer {
             bail!("rotary tables cover {} cells, need {cells}", cos.dim(0)?)
         }
 
-        let new_keys = self.k_proj.forward(x)?;
-        let keys = match cache.keys.take() {
-            Some(prev) => Tensor::cat(&[&prev, &new_keys], 0)?,
-            None => new_keys,
-        };
-        cache.keys = Some(keys.clone());
+        let keys = cache.append(&self.k_proj.forward(x)?)?;
 
         // Every query sees a prefix of the cache, so the complete blocks it
         // sees are a prefix of the blocks complete over the whole cache. While
@@ -152,7 +231,7 @@ impl QsaIndexer {
         // scores are not needed.
         let blocks = cells / ratio;
         let keep_blocks = budget / ratio;
-        let scores = if blocks <= keep_blocks {
+        Ok(if blocks <= keep_blocks {
             None
         } else {
             // Queries: per-head norm, then rotary at their own positions.
@@ -196,8 +275,6 @@ impl QsaIndexer {
                 .to_dtype(DType::F32)?
                 .broadcast_matmul(&pooled.to_dtype(DType::F32)?.t()?)?; // [heads, seq, blocks]
             Some((per_head.relu()?.sum(0)? * scale)?.contiguous()?)
-        };
-        // Top-k over the scores stays on the device where a kernel exists.
-        qsa_block_mask(scores.as_ref(), seq, start, ratio, keep_blocks, x.device())
+        })
     }
 }

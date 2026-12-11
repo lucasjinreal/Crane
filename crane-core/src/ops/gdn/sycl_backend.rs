@@ -56,11 +56,42 @@ unsafe extern "C" {
         key_dim: i32,
         chunked: i32,
     ) -> i32;
+
+    fn crane_gdn_decode_sycl(
+        queue: *mut c_void,
+        dtype: i32,
+        qkv: *const c_void,
+        conv_in: *const c_void,
+        conv_w: *const f32,
+        conv_out: *mut c_void,
+        a: *const c_void,
+        b: *const c_void,
+        z: *const c_void,
+        neg_a: *const f32,
+        dt_bias: *const f32,
+        norm_w: *const f32,
+        eps: f32,
+        act: i32,
+        state_in: *const f32,
+        state_out: *mut f32,
+        y: *mut c_void,
+        hk: i32,
+        hv: i32,
+        kdim: i32,
+        vdim: i32,
+        key_dim: i32,
+        chunked: i32,
+    ) -> i32;
 }
 
 /// Pointer to element `offset` (in elements of `dtype`) of a SYCL tensor's
 /// storage.
-fn sycl_ptr(s: &Storage, offset: usize, dtype: DType, name: &str) -> Result<*const c_void> {
+pub(crate) fn sycl_ptr(
+    s: &Storage,
+    offset: usize,
+    dtype: DType,
+    name: &str,
+) -> Result<*const c_void> {
     match s {
         Storage::Sycl(st) => Ok(unsafe {
             st.buf()
@@ -183,6 +214,135 @@ pub fn gdn_fused_sycl(
         false,
     );
     Ok(Some((y, state_out)))
+}
+
+/// Operands of [`gdn_decode_sycl`]: one token's raw projections and the
+/// layer's state and constants.
+pub struct DecodeInputs<'a> {
+    /// `[1, 1, conv_dim]` Q|K|V before the conv, model dtype.
+    pub qkv: &'a Tensor,
+    /// `[1, 1, Hv]` gate projections, any dtype.
+    pub a: &'a Tensor,
+    pub b: &'a Tensor,
+    /// `[1, 1, Hv, V]` output gate, any dtype.
+    pub z: &'a Tensor,
+    /// `[1, conv_dim, 4]` conv state, model dtype.
+    pub conv_state: &'a Tensor,
+    /// `[1, Hv, K, V]` recurrent state.
+    pub state: &'a Tensor,
+    /// `[conv_dim, 4]` / `[V]` f32, rounded through the model dtype.
+    pub conv_w: &'a Tensor,
+    pub norm_w: &'a Tensor,
+    pub neg_exp_a_log: &'a Tensor,
+    pub dt_bias: &'a Tensor,
+    pub eps: f32,
+    pub sigmoid_gate: bool,
+}
+
+/// One decode step of a GDN layer from its raw projections to the input of
+/// its output projection, in a single launch (`crane_gdn_decode_sycl` in
+/// `kernels/sycl/gdn.cpp`): causal conv + SiLU, the [`gdn_fused_sycl`] work,
+/// and the gated RMSNorm. Returns `(y [1, 1, Hv * V], conv_state,
+/// recurrent_state)`, or `None` when the shapes or dtype are outside what the
+/// kernel covers (the caller then takes the op-by-op path).
+///
+/// # Errors
+///
+/// Returns an error if an operand is not a SYCL tensor or the launch fails.
+pub fn gdn_decode_sycl(
+    inp: &DecodeInputs<'_>,
+    dims: &super::GdnDims,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    let dtype = inp.qkv.dtype();
+    let dtype_tag = match dtype {
+        DType::F32 => 0,
+        DType::F16 => 1,
+        _ => return Ok(None),
+    };
+    let (kd, vd, hv) = (dims.head_k_dim, dims.head_v_dim, dims.num_v_heads);
+    let conv_dim = dims.conv_dim;
+    if !matches!(kd, 64 | 128 | 256)
+        || vd % 4 != 0
+        || !(64..=256).contains(&vd)
+        || inp.qkv.dims() != [1, 1, conv_dim]
+        || inp.conv_state.dims() != [1, conv_dim, 4]
+        || inp.conv_state.dtype() != dtype
+        || inp.conv_w.dims() != [conv_dim, 4]
+        || inp.norm_w.dims() != [vd]
+    {
+        return Ok(None);
+    }
+
+    let qkv = inp.qkv.contiguous()?;
+    let a = inp.a.to_dtype(dtype)?.contiguous()?;
+    let b = inp.b.to_dtype(dtype)?.contiguous()?;
+    let z = inp.z.to_dtype(dtype)?.contiguous()?;
+    let conv_in = inp.conv_state.contiguous()?;
+    let state = inp.state.to_dtype(DType::F32)?.contiguous()?;
+    let neg_a = inp.neg_exp_a_log.flatten_all()?.contiguous()?;
+    let dt_bias = inp.dt_bias.flatten_all()?.contiguous()?;
+
+    let dev = qkv.device().as_sycl_device()?.clone();
+    let queue = dev.queue().native_ptr();
+    let ptr = |t: &Tensor, dt: DType, name: &str| -> Result<*const c_void> {
+        let (s, l) = t.storage_and_layout();
+        sycl_ptr(&s, l.start_offset(), dt, name)
+    };
+    let y_elems = hv * vd;
+    let conv_elems = conv_dim * 4;
+    let state_elems = hv * kd * vd;
+    let y_buf = dev.alloc_bytes(y_elems * dtype.size_in_bytes())?;
+    let conv_buf = dev.alloc_bytes(conv_elems * dtype.size_in_bytes())?;
+    let state_buf = dev.alloc_bytes(state_elems * std::mem::size_of::<f32>())?;
+    let to_i32 = |n: usize| {
+        i32::try_from(n).map_err(|_| candle_core::Error::Msg(format!("gdn: {n} exceeds i32")))
+    };
+
+    let status = unsafe {
+        crane_gdn_decode_sycl(
+            queue,
+            dtype_tag,
+            ptr(&qkv, dtype, "qkv")?,
+            ptr(&conv_in, dtype, "conv_state")?,
+            ptr(inp.conv_w, DType::F32, "conv_w")?.cast(),
+            conv_buf.as_mut_ptr(),
+            ptr(&a, dtype, "a")?,
+            ptr(&b, dtype, "b")?,
+            ptr(&z, dtype, "z")?,
+            ptr(&neg_a, DType::F32, "neg_exp_a_log")?.cast(),
+            ptr(&dt_bias, DType::F32, "dt_bias")?.cast(),
+            ptr(inp.norm_w, DType::F32, "norm_w")?.cast(),
+            inp.eps,
+            i32::from(inp.sigmoid_gate),
+            ptr(&state, DType::F32, "state")?.cast(),
+            state_buf.as_mut_ptr().cast(),
+            y_buf.as_mut_ptr(),
+            to_i32(dims.num_k_heads)?,
+            to_i32(hv)?,
+            to_i32(kd)?,
+            to_i32(vd)?,
+            to_i32(dims.key_dim)?,
+            i32::from(dims.v_head_order == super::VHeadOrder::Chunked),
+        )
+    };
+    match status {
+        0 => {},
+        2 => return Ok(None),
+        _ => candle_core::bail!("crane_gdn_decode_sycl failed (status {status})"),
+    }
+    let wrap = |buf, dt: DType, elems: usize, shape: &[usize]| {
+        Tensor::from_storage(
+            Storage::Sycl(SyclStorage::from_buffer(&dev, buf, dt, elems)),
+            shape,
+            BackpropOp::none(),
+            false,
+        )
+    };
+    Ok(Some((
+        wrap(y_buf, dtype, y_elems, &[1, 1, y_elems]),
+        wrap(conv_buf, dtype, conv_elems, &[1, conv_dim, 4]),
+        wrap(state_buf, DType::F32, state_elems, &[1, hv, kd, vd]),
+    )))
 }
 
 /// Run the gated delta rule recurrence on SYCL.
@@ -521,6 +681,154 @@ mod tests {
                 assert!(
                     diff / scale < 1e-4,
                     "{name} bh={bh} s={s} k={kd} v={vd}: rel diff {}",
+                    diff / scale
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// [`super::gdn_decode_sycl`] against the op chain it replaces on the
+    /// same device: the decode conv (`causal_conv1d_ckpt`), the fused
+    /// recurrence ([`super::gdn_fused_sycl`]) and the gated norm
+    /// (`RmsNormGated`), for both gate activations, head orders and dtypes.
+    #[test]
+    fn sycl_decode_matches_op_chain() -> candle_core::Result<()> {
+        use super::super::cache::GdnLayerCache;
+        use super::super::conv::causal_conv1d_ckpt;
+        use super::super::norm::{GateActivation, RmsNormGated};
+        use super::super::{GdnDims, VHeadOrder};
+        use candle_core::DType;
+
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        let dev = Device::new_sycl(0)?;
+        for (hk, hv, kd, vd, order, act, dtype) in [
+            (
+                2,
+                4,
+                128,
+                128,
+                VHeadOrder::Chunked,
+                GateActivation::Sigmoid,
+                DType::F16,
+            ),
+            (
+                2,
+                4,
+                128,
+                128,
+                VHeadOrder::Interleaved,
+                GateActivation::Silu,
+                DType::F16,
+            ),
+            (
+                3,
+                3,
+                64,
+                128,
+                VHeadOrder::Chunked,
+                GateActivation::Sigmoid,
+                DType::F32,
+            ),
+            (
+                2,
+                6,
+                128,
+                64,
+                VHeadOrder::Interleaved,
+                GateActivation::Silu,
+                DType::F32,
+            ),
+        ] {
+            let dims = GdnDims {
+                hidden_size: 0,
+                num_k_heads: hk,
+                num_v_heads: hv,
+                head_k_dim: kd,
+                head_v_dim: vd,
+                conv_kernel_size: 4,
+                key_dim: hk * kd,
+                value_dim: hv * vd,
+                conv_dim: 2 * hk * kd + hv * vd,
+                v_per_group: hv / hk,
+                v_head_order: order,
+            };
+            let c = dims.conv_dim;
+            let qkv = Tensor::randn(0f32, 1.0, (1, 1, c), &dev)?.to_dtype(dtype)?;
+            let conv_state = Tensor::randn(0f32, 1.0, (1, c, 4), &dev)?.to_dtype(dtype)?;
+            let conv1d_weight = (Tensor::randn(0f32, 0.5, (c, 1, 4), &dev)?).to_dtype(dtype)?;
+            let a = Tensor::randn(0f32, 1.0, (1, 1, hv), &dev)?.to_dtype(dtype)?;
+            let b = Tensor::randn(0f32, 1.0, (1, 1, hv), &dev)?.to_dtype(dtype)?;
+            let z = Tensor::randn(0f32, 1.0, (1, 1, hv, vd), &dev)?.to_dtype(dtype)?;
+            let neg_a = (Tensor::rand(0f32, 1.0, (1, 1, hv), &dev)? * -1.0)?;
+            let dt_bias = Tensor::randn(0f32, 1.0, (1, 1, hv), &dev)?;
+            let state = Tensor::randn(0f32, 0.1, (1, hv, kd, vd), &dev)?;
+            let norm_weight = Tensor::rand(0.5f32, 1.5, vd, &dev)?.to_dtype(dtype)?;
+            let eps = 1e-6;
+
+            // The op chain.
+            let mut cache = GdnLayerCache {
+                conv_state: conv_state.clone(),
+                recurrent_state: state.clone(),
+                checkpoint_at: None,
+                checkpoint: None,
+                prefer_serial: false,
+                fla_numerics: false,
+            };
+            let (conv_out, _) = causal_conv1d_ckpt(&qkv, &conv1d_weight, &dims, &mut cache, None)?;
+            let (y_ref, state_ref) =
+                super::gdn_fused_sycl(&conv_out, &a, &b, &neg_a, &dt_bias, &state, &dims)?
+                    .expect("shapes the fused kernel covers");
+            let norm = RmsNormGated::from_weight(norm_weight.clone(), eps, act);
+            let want = norm
+                .forward(&y_ref.reshape((hv, vd))?, &z.reshape((hv, vd))?)?
+                .flatten_all()?;
+
+            // The fused step.
+            let via = |t: &Tensor| t.to_dtype(dtype)?.to_dtype(DType::F32)?.contiguous();
+            let conv_w = via(&conv1d_weight.squeeze(1)?)?;
+            let norm_w = via(&norm_weight)?;
+            let (y, conv_next, state_next) = super::gdn_decode_sycl(
+                &super::DecodeInputs {
+                    qkv: &qkv,
+                    a: &a,
+                    b: &b,
+                    z: &z,
+                    conv_state: &conv_state,
+                    state: &state,
+                    conv_w: &conv_w,
+                    norm_w: &norm_w,
+                    neg_exp_a_log: &neg_a,
+                    dt_bias: &dt_bias,
+                    #[allow(clippy::cast_possible_truncation)]
+                    eps: eps as f32,
+                    sigmoid_gate: act == GateActivation::Sigmoid,
+                },
+                &dims,
+            )?
+            .expect("shapes the decode kernel covers");
+
+            let host = |t: &Tensor| t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+            assert_eq!(
+                host(&conv_next)?,
+                host(&cache.conv_state)?,
+                "conv state {dtype:?} {order:?}"
+            );
+            let tol = if dtype == DType::F16 { 2e-3 } else { 1e-4 };
+            for (name, got, want) in [
+                ("y", host(&y)?, host(&want)?),
+                ("state", host(&state_next)?, host(&state_ref)?),
+            ] {
+                let scale = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+                let diff = got
+                    .iter()
+                    .zip(&want)
+                    .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    diff / scale < tol,
+                    "{name} {dtype:?} hk={hk} hv={hv} k={kd} v={vd} {order:?} {act:?}: rel diff {}",
                     diff / scale
                 );
             }

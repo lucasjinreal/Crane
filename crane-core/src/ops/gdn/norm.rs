@@ -76,17 +76,17 @@ impl RmsNormGated {
         }
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
     pub(super) fn activation(&self) -> GateActivation {
         self.activation
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
     pub(super) fn eps(&self) -> f32 {
         self.eps
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
     pub(super) fn weight(&self) -> &Tensor {
         &self.weight
     }

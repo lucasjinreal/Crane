@@ -148,9 +148,42 @@ impl GatedResidual {
     ///
     /// Returns an error if a projection or tensor op fails.
     pub fn mix(&self, streams: &Tensor) -> Result<(Tensor, Option<Injection>)> {
+        self.mix_normed(&self.norm.forward(streams)?)
+    }
+
+    /// [`combine`] the previous block's output into `streams`, then
+    /// [`Self::mix`] the result: `(streams, block input, injection)`. The
+    /// combine and this mixer's norm are one kernel on SYCL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a projection or tensor op fails.
+    pub fn combine_mix(
+        &self,
+        streams: &Tensor,
+        block_out: &Tensor,
+        injection: &Injection,
+    ) -> Result<(Tensor, Tensor, Option<Injection>)> {
+        let (streams, normed) = hc_ops::combine_norm(
+            streams,
+            block_out,
+            &injection.logits,
+            injection.scale,
+            &self.norm.alpha,
+            self.norm.eps,
+        )?;
+        let (x, inject) = self.mix_normed(&normed)?;
+        Ok((streams, x, inject))
+    }
+
+    /// [`Self::mix`] from the normed streams.
+    fn mix_normed(&self, normed: &Tensor) -> Result<(Tensor, Option<Injection>)> {
         let inv_hc = 1.0 / self.hc_count as f64;
-        let normed = self.norm.forward(streams)?;
-        let low = hc_ops::scaled_silu(&self.down.forward(&normed)?, inv_hc)?;
+        #[cfg(feature = "sycl")]
+        if let Some(mixed) = self.mix_normed_sycl(normed, inv_hc)? {
+            return Ok(mixed);
+        }
+        let low = hc_ops::scaled_silu(&self.down.forward(normed)?, inv_hc)?;
         let gate = self.up.forward(&low)?;
         let mixed = hc_ops::gated_stream_mean(&gate, &normed, self.hc_count)?;
         let inject = self
@@ -164,6 +197,47 @@ impl GatedResidual {
             })
             .transpose()?;
         Ok((mixed, inject))
+    }
+
+    /// One token's [`Self::mix_normed`] on SYCL as two kernels, the
+    /// projections fused with the ops around them; `None` where they do not
+    /// apply (several rows, or weights other than `Q8_0`).
+    #[cfg(feature = "sycl")]
+    fn mix_normed_sycl(
+        &self,
+        normed: &Tensor,
+        inv_hc: f64,
+    ) -> Result<Option<(Tensor, Option<Injection>)>> {
+        use crate::ops::hyper_connection::sycl_decode;
+        let q8 = |l: &LinearLayer| match l {
+            LinearLayer::Quantized(crate::ops::linear::QuantizedLinear {
+                matmul: candle_core::quantized::QMatMul::QTensor(w),
+                bias: None,
+            }) => Some(w.clone()),
+            _ => None,
+        };
+        let (Some(down), Some(up)) = (q8(&self.down), q8(&self.up)) else {
+            return Ok(None);
+        };
+        let inject = match &self.inject {
+            Some(l) => match q8(l) {
+                Some(w) => Some(w),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let Some((low, logits)) = sycl_decode::down_low(normed, &down, inject.as_deref(), inv_hc)?
+        else {
+            return Ok(None);
+        };
+        let Some(mixed) = sycl_decode::up_mix(&low, &up, normed, self.hc_count)? else {
+            return Ok(None);
+        };
+        let inject = logits.map(|logits| Injection {
+            logits,
+            scale: inv_hc,
+        });
+        Ok(Some((mixed, inject)))
     }
 }
 

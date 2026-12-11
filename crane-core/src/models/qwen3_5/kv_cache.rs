@@ -138,6 +138,28 @@ impl KvCache {
         self.len() == 0
     }
 
+    /// For a kernel that writes the new K/V itself: make room for `add` more
+    /// positions and return the whole `[B, kv_heads, capacity, head_dim]`
+    /// stores and the position to write at, counting the `add` positions as
+    /// cached. `shape` is `(B, kv_heads, head_dim)`. `None` (and nothing
+    /// changed) for a quantized cache or one stored in another dtype.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if growing the stores fails.
+    pub fn reserve(
+        &mut self,
+        shape: (usize, usize, usize),
+        add: usize,
+        dtype: DType,
+        device: &candle_core::Device,
+    ) -> Result<Option<(Tensor, Tensor, usize)>> {
+        match self {
+            Self::Fp(c) => c.reserve(shape, add, dtype, device),
+            Self::Quant(_) => Ok(None),
+        }
+    }
+
     #[must_use]
     pub fn byte_size(&self) -> usize {
         match self {
@@ -190,6 +212,31 @@ fn grow_append(buf: &mut Option<Tensor>, new: &Tensor, filled: usize) -> Result<
     }
 }
 
+/// A store `[B, H, capacity, D]` with room for `filled + add` positions,
+/// keeping `0..filled`: `buf` itself, or a copy grown with `ROOM` headroom.
+fn grow_store(
+    buf: &mut Option<Tensor>,
+    (b, h, d): (usize, usize, usize),
+    filled: usize,
+    add: usize,
+    dtype: DType,
+    device: &candle_core::Device,
+) -> Result<Tensor> {
+    let total = filled + add;
+    let store = match buf.take() {
+        Some(store) if store.dim(2)? >= total => store,
+        old => {
+            let grown = Tensor::zeros((b, h, total + ROOM, d), dtype, device)?;
+            if let Some(old) = old.filter(|_| filled > 0) {
+                grown.slice_set(&old.narrow(2, 0, filled)?, 2, 0)?;
+            }
+            grown
+        },
+    };
+    *buf = Some(store.clone());
+    Ok(store)
+}
+
 // ── Fp backend (lossless) ─────────────────────────────────────────────────
 
 /// Lossless f16/bf16 cache: pre-allocated buffers written with `slice_set`
@@ -204,6 +251,34 @@ pub struct FpKvCache {
 impl FpKvCache {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl FpKvCache {
+    /// See [`KvCache::reserve`].
+    fn reserve(
+        &mut self,
+        shape: (usize, usize, usize),
+        add: usize,
+        dtype: DType,
+        device: &candle_core::Device,
+    ) -> Result<Option<(Tensor, Tensor, usize)>> {
+        let (b, h, d) = shape;
+        let fits = |t: &Option<Tensor>| {
+            t.as_ref().is_none_or(|t| {
+                t.dtype() == dtype
+                    && t.dims4()
+                        .is_ok_and(|(tb, th, _, td)| (tb, th, td) == (b, h, d))
+            })
+        };
+        if !fits(&self.k) || !fits(&self.v) {
+            return Ok(None);
+        }
+        let pos = self.seq_len;
+        let k = grow_store(&mut self.k, shape, pos, add, dtype, device)?;
+        let v = grow_store(&mut self.v, shape, pos, add, dtype, device)?;
+        self.seq_len += add;
+        Ok(Some((k, v, pos)))
     }
 }
 

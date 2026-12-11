@@ -26,18 +26,24 @@ pub fn grouped_rms_norm(x: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> 
     if let Some(dtype) = sycl_dtype(x) {
         let rows = rows_of(x, groups * group)?;
         let x = x.contiguous()?;
-        let alpha = alpha.to_dtype(x.dtype())?.contiguous()?;
+        // The kernel rounds the f32 gain through the activation dtype itself:
+        // no cast launch per call.
+        let alpha = alpha.to_dtype(DType::F32)?.contiguous()?;
         return sycl::launch(&x, x.shape().clone(), |q, out| unsafe {
             Ok(sycl::crane_hc_norm_sycl(
                 q,
                 dtype,
                 sycl::ptr(&x)?,
-                sycl::ptr(&alpha)?,
+                sycl::ptr(&alpha)?.cast(),
                 out,
                 rows,
                 sycl::int(groups)?,
                 sycl::int(group)?,
                 eps,
+                std::ptr::null(),
+                std::ptr::null(),
+                0.0,
+                std::ptr::null_mut(),
             ))
         });
     }
@@ -261,6 +267,181 @@ pub fn gated_combine(
         .broadcast_mul(&weights.to_dtype(block.dtype())?.unsqueeze(D::Minus1)?)?
         .flatten_from(D::Minus2)?;
     streams + injected.to_dtype(streams.dtype())?
+}
+
+/// [`gated_combine`] then [`grouped_rms_norm`] of its result, returning
+/// `(streams, normed)`: one kernel on SYCL, which a decoded token runs
+/// between every block and the next mixer.
+///
+/// # Errors
+///
+/// Returns an error if the shapes disagree or a kernel fails.
+pub fn combine_norm(
+    streams: &Tensor,
+    block: &Tensor,
+    logits: &Tensor,
+    scale: f64,
+    alpha: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "sycl")]
+    if let Some(dtype) = sycl_dtype(streams) {
+        let (groups, group) = alpha.dims2()?;
+        if logits.dims().last() == Some(&groups) && block.dims().last() == Some(&group) {
+            let rows = rows_of(streams, groups * group)?;
+            let streams = streams.contiguous()?;
+            let block = block.to_dtype(streams.dtype())?.contiguous()?;
+            let logits = logits.to_dtype(streams.dtype())?.contiguous()?;
+            let alpha = alpha.to_dtype(DType::F32)?.contiguous()?;
+            let combined = sycl::alloc_like(&streams, streams.shape().clone())?;
+            #[allow(clippy::cast_possible_truncation)]
+            let normed = sycl::launch(&streams, streams.shape().clone(), |q, out| unsafe {
+                Ok(sycl::crane_hc_norm_sycl(
+                    q,
+                    dtype,
+                    sycl::ptr(&streams)?,
+                    sycl::ptr(&alpha)?.cast(),
+                    out,
+                    rows,
+                    sycl::int(groups)?,
+                    sycl::int(group)?,
+                    eps,
+                    sycl::ptr(&block)?,
+                    sycl::ptr(&logits)?,
+                    scale as f32,
+                    sycl::ptr(&combined)?.cast_mut(),
+                ))
+            })?;
+            return Ok((combined, normed));
+        }
+    }
+    let combined = gated_combine(streams, block, logits, scale)?;
+    let normed = grouped_rms_norm(&combined, alpha, eps)?;
+    Ok((combined, normed))
+}
+
+/// One token's mixer projections on SYCL, each fused with the elementwise
+/// op that follows it (see `kernels/sycl/hyper_connection.cpp`). The weights
+/// must be `Q8_0`, as released GGUFs store them; `None` otherwise, and the
+/// caller takes the op chain. Outputs match it bit for bit.
+#[cfg(feature = "sycl")]
+pub mod sycl_decode {
+    use candle_core::quantized::{GgmlDType, QTensor};
+    use candle_core::{Result, Shape, Tensor};
+
+    use super::{sycl, sycl_dtype};
+
+    fn q8_rows(w: &QTensor, k: usize) -> Option<usize> {
+        let (rows, cols) = w.shape().dims2().ok()?;
+        (w.dtype() == GgmlDType::Q8_0 && cols == k && w.device().is_sycl()).then_some(rows)
+    }
+
+    /// `(silu(scale * down . normed), inject . normed)` for one row:
+    /// `normed` `[.., k]`, `down` `[low_rank, k]`, `inject` `[hc, k]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a kernel fails.
+    pub fn down_low(
+        normed: &Tensor,
+        down: &QTensor,
+        inject: Option<&QTensor>,
+        scale: f64,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        let Some(dtype) = sycl_dtype(normed) else {
+            return Ok(None);
+        };
+        let k = *normed.dims().last().unwrap_or(&0);
+        let (Some(n_down), n_inj) = (q8_rows(down, k), inject.map(|w| q8_rows(w, k))) else {
+            return Ok(None);
+        };
+        if normed.elem_count() != k || n_inj == Some(None) {
+            return Ok(None);
+        }
+        let n_inj = n_inj.flatten();
+        let lead = &normed.dims()[..normed.rank() - 1];
+        let shape = |n: usize| Shape::from([lead, &[n]].concat());
+        let normed = normed.contiguous()?;
+        let low = sycl::alloc_like(&normed, shape(n_down))?;
+        let logits = n_inj
+            .map(|n| sycl::alloc_like(&normed, shape(n)))
+            .transpose()?;
+        let w_inj = inject.map(|w| w.device_ptr()).transpose()?;
+        #[allow(clippy::cast_possible_truncation)]
+        let status = unsafe {
+            sycl::crane_hc_down_low_sycl(
+                sycl::queue(&normed)?,
+                dtype,
+                sycl::ptr(&normed)?,
+                down.device_ptr()?.cast(),
+                sycl::int(n_down)?,
+                w_inj.map_or(std::ptr::null(), <*const u8>::cast),
+                sycl::int(n_inj.unwrap_or(0))?,
+                sycl::int(k)?,
+                scale as f32,
+                sycl::ptr(&low)?.cast_mut(),
+                logits.as_ref().map_or(Ok(std::ptr::null_mut()), |l| {
+                    sycl::ptr(l).map(<*const _>::cast_mut)
+                })?,
+            )
+        };
+        match status {
+            0 => Ok(Some((low, logits))),
+            2 => Ok(None),
+            _ => candle_core::bail!("crane_hc_down_low_sycl failed (status {status})"),
+        }
+    }
+
+    /// `mean_g sigmoid(up . low)[g] * normed[g]` for one row: `low` `[..,
+    /// k]`, `up` `[groups * group, k]`, `normed` `[.., groups * group]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a kernel fails.
+    pub fn up_mix(
+        low: &Tensor,
+        up: &QTensor,
+        normed: &Tensor,
+        groups: usize,
+    ) -> Result<Option<Tensor>> {
+        let Some(dtype) = sycl_dtype(low) else {
+            return Ok(None);
+        };
+        let k = *low.dims().last().unwrap_or(&0);
+        let width = *normed.dims().last().unwrap_or(&0);
+        if q8_rows(up, k) != Some(width)
+            || groups == 0
+            || width % groups != 0
+            || low.elem_count() != k
+            || normed.elem_count() != width
+            || normed.dtype() != low.dtype()
+        {
+            return Ok(None);
+        }
+        let group = width / groups;
+        let lead = &normed.dims()[..normed.rank() - 1];
+        let low = low.contiguous()?;
+        let normed = normed.contiguous()?;
+        let out = sycl::alloc_like(&normed, Shape::from([lead, &[group]].concat()))?;
+        let status = unsafe {
+            sycl::crane_hc_up_mix_sycl(
+                sycl::queue(&normed)?,
+                dtype,
+                sycl::ptr(&low)?,
+                up.device_ptr()?.cast(),
+                sycl::int(k)?,
+                sycl::ptr(&normed)?,
+                sycl::int(groups)?,
+                sycl::int(group)?,
+                sycl::ptr(&out)?.cast_mut(),
+            )
+        };
+        match status {
+            0 => Ok(Some(out)),
+            2 => Ok(None),
+            _ => candle_core::bail!("crane_hc_up_mix_sycl failed (status {status})"),
+        }
+    }
 }
 
 /// The kernels' dtype tag, if `x` can take the SYCL path.
@@ -599,12 +780,40 @@ mod sycl {
             q: *mut c_void,
             dtype: i32,
             x: *const c_void,
-            alpha: *const c_void,
+            alpha: *const f32,
             out: *mut c_void,
             rows: i32,
             groups: i32,
             group: i32,
             eps: f32,
+            block: *const c_void,
+            logits: *const c_void,
+            scale: f32,
+            streams_out: *mut c_void,
+        ) -> i32;
+        pub fn crane_hc_down_low_sycl(
+            q: *mut c_void,
+            dtype: i32,
+            normed: *const c_void,
+            w_down: *const c_void,
+            n_down: i32,
+            w_inj: *const c_void,
+            n_inj: i32,
+            k: i32,
+            scale: f32,
+            low: *mut c_void,
+            logits: *mut c_void,
+        ) -> i32;
+        pub fn crane_hc_up_mix_sycl(
+            q: *mut c_void,
+            dtype: i32,
+            low: *const c_void,
+            w_up: *const c_void,
+            k: i32,
+            normed: *const c_void,
+            groups: i32,
+            group: i32,
+            out: *mut c_void,
         ) -> i32;
         pub fn crane_hc_low_sycl(
             q: *mut c_void,
@@ -655,6 +864,26 @@ mod sycl {
             }),
             _ => candle_core::bail!("hyper-connection op: expected a sycl tensor"),
         }
+    }
+
+    /// The SYCL queue `t` lives on.
+    pub fn queue(t: &Tensor) -> Result<*mut c_void> {
+        Ok(t.device().as_sycl_device()?.queue().native_ptr())
+    }
+
+    /// An uninitialized tensor of `like`'s dtype and device with `shape`,
+    /// for a kernel to fill.
+    pub fn alloc_like(like: &Tensor, shape: Shape) -> Result<Tensor> {
+        let dev = like.device().as_sycl_device()?.clone();
+        let dtype = like.dtype();
+        let n = shape.elem_count();
+        let out = dev.alloc_bytes(n * dtype.size_in_bytes())?;
+        Ok(Tensor::from_storage(
+            Storage::Sycl(SyclStorage::from_buffer(&dev, out, dtype, n)),
+            shape,
+            BackpropOp::none(),
+            false,
+        ))
     }
 
     /// Allocate an output like `like` with `shape` and run `kernel` into it.

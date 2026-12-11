@@ -118,6 +118,7 @@ fn main() {
         // All out-of-tree SYCL kernels build into one shared object.
         let sources = [
             "kernels/sycl/gdn.cpp",
+            "kernels/sycl/attention.cpp",
             "kernels/sycl/fused_ops.cpp",
             "kernels/sycl/quant_iq.cpp",
             "kernels/sycl/hyper_connection.cpp",
@@ -146,6 +147,10 @@ fn main() {
                 "-std=c++20",
                 "-fno-fast-math",
                 "-ffp-contract=off",
+                // IEEE-rounded f32 `/` and `sqrt`, as the candle fork's kernels
+                // build with, so fused kernels match its op chain bit for bit.
+                "-foffload-fp32-prec-div",
+                "-foffload-fp32-prec-sqrt",
                 "-Wno-unknown-pragmas",
                 "-shared",
             ])

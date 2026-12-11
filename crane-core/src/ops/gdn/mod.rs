@@ -76,4 +76,6 @@ pub use projection::{GdnInputProjection, GdnInputProjectionKind, GdnPart, GdnPro
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 pub use rocm_backend::gdn_recurrence_rocm;
 #[cfg(all(feature = "sycl", not(feature = "cuda"), not(feature = "rocm")))]
+pub(crate) use sycl_backend::sycl_ptr;
+#[cfg(all(feature = "sycl", not(feature = "cuda"), not(feature = "rocm")))]
 pub use sycl_backend::{gdn_fused_sycl, gdn_recurrence_sycl};
