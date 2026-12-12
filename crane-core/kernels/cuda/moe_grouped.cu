@@ -2,7 +2,7 @@
 //
 // Grouped-by-expert `MoE` matvec for small token batches (DSpark verify
 // blocks, short prefill chunks) over packed llama.cpp k-quant experts
-// (`[experts, rows, cols]`, Q4_K / Q5_K / Q6_K).
+// (`[experts, rows, cols]`, Q4_K / Q5_K / Q6_K / IQ4_XS).
 //
 // candle's `indexed_moe_forward` launches one thread block per (output row,
 // token-expert pair), so an expert routed by several tokens of the batch is
@@ -13,7 +13,8 @@
 //
 // Activations come pre-quantized to int8 with one f32 scale per 32 values
 // (`iq4_quantize_q8_*` in `quant_iq4.cu`). The output is f32, laid out like
-// `indexed_moe_forward`'s: `out[pair * n_rows + row]`.
+// `indexed_moe_forward`'s, `out[pair * out_stride + row]` (`out_stride` is
+// `n_rows` unless two projections share one output, as gate and up do).
 
 #include <stdint.h>
 #include <cuda_bf16.h>
@@ -24,10 +25,28 @@
 #define MG_PAIRS 8        // activation rows accumulated per pass over a weight row
 #define MG_GROUP_THREADS 256
 
-enum MgType { MG_Q4_K = 0, MG_Q5_K = 1, MG_Q6_K = 2 };
+enum MgType { MG_Q4_K = 0, MG_Q5_K = 1, MG_Q6_K = 2, MG_IQ4_XS = 3 };
 
 template <int TY> __device__ __forceinline__ constexpr int mg_block_bytes() {
-    return TY == MG_Q4_K ? 144 : TY == MG_Q5_K ? 176 : 210;
+    return TY == MG_Q4_K ? 144 : TY == MG_Q5_K ? 176 : TY == MG_Q6_K ? 210 : 136;
+}
+
+// The IQ4_NL / IQ4_XS codebook as int8, four per word for `__byte_perm`. A
+// copy of `iq4_lookup4` in `quant_iq4.cu` (which ROCm compiles from an
+// embedded string, so the two cannot share a header).
+#define MG_IQ4_KV_0 0xBFAD9881u  // -127 -104  -83  -65
+#define MG_IQ4_KV_1 0xF6EADDCFu  //  -49  -35  -22  -10
+#define MG_IQ4_KV_2 0x26190D01u  //    1   13   25   38
+#define MG_IQ4_KV_3 0x71594535u  //   53   69   89  113
+
+// Four nibbles (one per byte of `n`, each 0..15) to four int8 codebook values.
+__device__ __forceinline__ int mg_iq4_lookup4(uint32_t n) {
+    const uint32_t low3 = n & 0x07070707u;
+    const uint32_t sel = (low3 & 0xfu) | ((low3 >> 4) & 0xf0u) | ((low3 >> 8) & 0xf00u) | ((low3 >> 12) & 0xf000u);
+    const uint32_t lo = __byte_perm(MG_IQ4_KV_0, MG_IQ4_KV_1, sel);
+    const uint32_t hi = __byte_perm(MG_IQ4_KV_2, MG_IQ4_KV_3, sel);
+    const uint32_t mask = ((n & 0x08080808u) >> 3) * 0xffu;
+    return int((lo & ~mask) | (hi & mask));
 }
 
 __device__ __forceinline__ float mg_half(const uint8_t * p) {
@@ -123,7 +142,8 @@ extern "C" __global__ void moe_group_pairs(
 // One lane's raw bytes of one block, loaded before any are decoded so that a
 // warp keeps several blocks' loads in flight.
 struct MgRaw {
-    uint4 head;   // Q4_K/Q5_K: d, dmin, 12 scale bytes. Q6_K: .x = d, .y = scale byte
+    uint4 head;   // Q4_K/Q5_K: d, dmin, 12 scale bytes. Q6_K: .x = d, .y = scale byte.
+                  // IQ4_XS: .x = d | scales_h << 16, .y = scales_l
     uint2 q;      // 8 quant bytes (Q6_K: `ql`)
     uint2 h;      // Q5_K/Q6_K high bits
 };
@@ -135,6 +155,13 @@ __device__ __forceinline__ MgRaw mg_load(const uint8_t * blk, int ib, int j0) {
         raw.head = *reinterpret_cast<const uint4 *>(blk);
         raw.q = *reinterpret_cast<const uint2 *>(blk + (TY == MG_Q5_K ? 48 : 16) + 32 * (ib / 2) + j0);
         raw.h = TY == MG_Q5_K ? *reinterpret_cast<const uint2 *>(blk + 16 + j0) : make_uint2(0, 0);
+    } else if (TY == MG_IQ4_XS) {
+        // Values 0..15 of sub-block ib are the low nibbles of its 16 `qs`
+        // bytes, values 16..31 the high ones.
+        const uint2 head = *reinterpret_cast<const uint2 *>(blk);
+        raw.head = make_uint4(head.x, head.y, 0, 0);
+        raw.q = *reinterpret_cast<const uint2 *>(blk + 8 + 16 * ib + (j0 & 15));
+        raw.h = make_uint2(0, 0);
     } else {
         const int half_idx = ib >> 2;
         const int k = ib & 3;
@@ -165,9 +192,19 @@ struct MgLane {
 };
 
 template <int TY>
-__device__ __forceinline__ MgLane mg_decode(const MgRaw & raw, int ib) {
+__device__ __forceinline__ MgLane mg_decode(const MgRaw & raw, int ib, int j0) {
     MgLane out;
-    if (TY == MG_Q4_K || TY == MG_Q5_K) {
+    if (TY == MG_IQ4_XS) {
+        // Signed codebook values and no minimum: `dm` stays 0 and the sum of
+        // the activations is not computed (see `mg_pairs`).
+        const int lo = (raw.head.y >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xf;
+        const int hi = (raw.head.x >> (16 + 2 * ib)) & 3;
+        out.dq = mg_half_bits(raw.head.x) * float((lo | (hi << 4)) - 32);
+        out.dm = 0.f;
+        const int shift = j0 & 16 ? 4 : 0;
+        out.q0 = mg_iq4_lookup4((raw.q.x >> shift) & 0x0f0f0f0fu);
+        out.q1 = mg_iq4_lookup4((raw.q.y >> shift) & 0x0f0f0f0fu);
+    } else if (TY == MG_Q4_K || TY == MG_Q5_K) {
         // ggml `get_scale_min_k4` over header bytes 4..15.
         int s, m;
         if (ib < 4) {
@@ -274,8 +311,12 @@ __device__ __forceinline__ void mg_pairs(
 #pragma unroll
         for (int i = 0; i < ITERS; ++i) {
             const int dot = __dp4a(w[i].q1, x[g][i].y, __dp4a(w[i].q0, x[g][i].x, 0));
-            const int sum = __dp4a(0x01010101, x[g][i].y, __dp4a(0x01010101, x[g][i].x, 0));
-            v[g] += d[g][i] * (w[i].dq * float(dot) - w[i].dm * float(sum));
+            if (TY == MG_IQ4_XS) {
+                v[g] += d[g][i] * (w[i].dq * float(dot));
+            } else {
+                const int sum = __dp4a(0x01010101, x[g][i].y, __dp4a(0x01010101, x[g][i].x, 0));
+                v[g] += d[g][i] * (w[i].dq * float(dot) - w[i].dm * float(sum));
+            }
         }
     }
     const float r = mg_reduce_multi<G>(v);
@@ -291,7 +332,7 @@ __device__ __forceinline__ void moe_grouped_matvec(
     const uint8_t * __restrict__ weights, unsigned long long expert_stride,
     const int8_t * __restrict__ xq, const float * __restrict__ xd,
     const uint32_t * __restrict__ group, float * __restrict__ out,
-    int n_rows, int cols, int x_div, int n_pairs) {
+    int n_rows, int cols, int x_div, int n_pairs, int out_stride) {
     __shared__ float partial[MG_WARPS][MG_PAIRS];
     __shared__ uint32_t pair_ids[MG_PAIRS];
     const uint32_t * experts = group + 1;
@@ -332,7 +373,7 @@ __device__ __forceinline__ void moe_grouped_matvec(
     MgLane w[ITERS];
 #pragma unroll
     for (int i = 0; i < ITERS; ++i) {
-        w[i] = mg_decode<TY>(raw[i], ib);
+        w[i] = mg_decode<TY>(raw[i], ib, j0);
         if (warp_in_row + i * wpr >= blocks) w[i].dq = w[i].dm = 0.f;
     }
 
@@ -360,7 +401,7 @@ __device__ __forceinline__ void moe_grouped_matvec(
             if (r < n && out_row < n_rows) {
                 float v = 0.f;
                 for (int k = 0; k < wpr; ++k) v += partial[local_row * wpr + k][r];
-                out[size_t(pair_ids[r]) * n_rows + out_row] = v;
+                out[size_t(pair_ids[r]) * out_stride + out_row] = v;
             }
         }
         __syncthreads();
@@ -371,9 +412,9 @@ __device__ __forceinline__ void moe_grouped_matvec(
     extern "C" __global__ void name(                                                          \
         const uint8_t * weights, unsigned long long expert_stride, const int8_t * xq,         \
         const float * xd, const uint32_t * group, float * out, int n_rows, int cols,          \
-        int x_div, int n_pairs) {                                                             \
+        int x_div, int n_pairs, int out_stride) {                                             \
         moe_grouped_matvec<TY, ITERS, WPR>(weights, expert_stride, xq, xd, group, out,        \
-                                           n_rows, cols, x_div, n_pairs);                     \
+                                           n_rows, cols, x_div, n_pairs, out_stride);         \
     }
 
 // `_iN_wW`: W warps share a row, each thread takes N of its 256-value blocks
@@ -388,6 +429,7 @@ __device__ __forceinline__ void moe_grouped_matvec(
 MG_VARIANTS(q4_k, MG_Q4_K)
 MG_VARIANTS(q5_k, MG_Q5_K)
 MG_VARIANTS(q6_k, MG_Q6_K)
+MG_VARIANTS(iq4_xs, MG_IQ4_XS)
 
 // ---------------------------------------------------------------------------
 // The glue around the two grouped projections, one launch each.

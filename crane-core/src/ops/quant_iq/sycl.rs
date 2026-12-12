@@ -36,6 +36,40 @@ unsafe extern "C" {
         cols: i32,
     ) -> i32;
 
+    fn crane_moe_up_sycl(
+        queue: *mut c_void,
+        ty: i32,
+        x_dtype: i32,
+        gate: *const c_void,
+        up: *const c_void,
+        expert_stride: usize,
+        ids: *const u32,
+        top_k: i32,
+        rows: i32,
+        cols: i32,
+        shared: *const c_void,
+        s_rows: i32,
+        x: *const c_void,
+        hidden: *mut f32,
+    ) -> i32;
+
+    fn crane_moe_down_sycl(
+        queue: *mut c_void,
+        ty: i32,
+        dtype: i32,
+        down: *const c_void,
+        expert_stride: usize,
+        ids: *const u32,
+        wts: *const f32,
+        top_k: i32,
+        out_rows: i32,
+        cols: i32,
+        shared: *const c_void,
+        logit: *const f32,
+        hidden: *const f32,
+        out: *mut c_void,
+    ) -> i32;
+
     fn crane_iq_dequant_sycl(
         queue: *mut c_void,
         ty: i32,
@@ -244,6 +278,126 @@ fn launch_matvec(
     ))
 }
 
+/// A device pointer to `t`'s first element.
+fn tensor_ptr(t: &Tensor, name: &str) -> Result<*const c_void> {
+    let (storage, layout) = t.storage_and_layout();
+    byte_ptr(
+        &storage,
+        layout.start_offset() * t.dtype().size_in_bytes(),
+        name,
+    )
+}
+
+/// One decode token's `MoE` feed-forward in two launches, replacing the
+/// routed gate / up / down mat-vecs, their `SwiGLU` and the combine, and a
+/// shared expert's mat-vecs. `x` is the token's `[1, cols]` activation (F32
+/// or F16), `ids` / `wts` its `[1, top_k]` routing; `gate` / `up` / `down`
+/// are packed `[experts, rows, cols]` / `[experts, cols, rows]` tensors (of
+/// types `gate_up_ty` and `down_ty`). `shared` is a shared expert of the same
+/// width: its `[2 * rows, cols]` gate-up and `[cols, rows]` down `Q8_0` device
+/// buffers and the `[1]` F32 gate logit (a contiguous view). Returns `[1, cols]` in `out_dtype`
+/// (F32 or F16), or `None` where the kernels do not apply.
+///
+/// # Errors
+///
+/// Returns an error if a launch fails.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_decode(
+    x: &Tensor,
+    ids: &Tensor,
+    wts: &Tensor,
+    gate_up: (&Tensor, &Tensor, IQuantType),
+    down: (&Tensor, IQuantType),
+    [rows, cols]: [usize; 2],
+    shared: Option<(*const c_void, *const c_void, &Tensor)>,
+    out_dtype: DType,
+) -> Result<Option<Tensor>> {
+    let (gate, up, gu_ty) = gate_up;
+    let (down, down_ty) = down;
+    let x_dtype = match x.dtype() {
+        DType::F32 | DType::F16 => x.dtype(),
+        _ => return Ok(None),
+    };
+    // Both kernels must accept the layer, or the first would have run alone.
+    if x.elem_count() != cols
+        || !cols.is_multiple_of(32)
+        || !rows.is_multiple_of(32)
+        || !matches!(out_dtype, DType::F32 | DType::F16)
+        || ids.dtype() != DType::U32
+        || wts.dtype() != DType::F32
+    {
+        return Ok(None);
+    }
+    let dev = x.device().as_sycl_device()?.clone();
+    let queue = dev.queue().native_ptr();
+    let x = x.contiguous()?;
+    let ids = ids.contiguous()?;
+    let wts = wts.contiguous()?;
+    let top_k = ids.elem_count();
+    let n_hidden = top_k * rows + if shared.is_some() { rows } else { 0 };
+    let hidden = dev.alloc_bytes(n_hidden * DType::F32.size_in_bytes())?;
+    let out = dev.alloc_bytes(cols * out_dtype.size_in_bytes())?;
+    let (sh_gu, sh_down, sh_logit) = match shared {
+        Some((gu, d, logit)) if logit.dtype() == DType::F32 => {
+            (gu, d, tensor_ptr(logit, "shared logit")?)
+        },
+        Some(_) => return Ok(None),
+        None => (std::ptr::null(), std::ptr::null(), std::ptr::null()),
+    };
+    let gu_stride = rows * (cols / gu_ty.block_size()) * gu_ty.block_bytes();
+    let down_stride = cols * (rows / down_ty.block_size()) * down_ty.block_bytes();
+    let status = unsafe {
+        crane_moe_up_sycl(
+            queue,
+            type_tag(gu_ty),
+            dtype_tag(x_dtype)?,
+            tensor_ptr(gate, "gate experts")?,
+            tensor_ptr(up, "up experts")?,
+            gu_stride,
+            tensor_ptr(&ids, "expert ids")?.cast(),
+            to_i32(top_k, "top_k")?,
+            to_i32(rows, "expert rows")?,
+            to_i32(cols, "expert cols")?,
+            sh_gu,
+            to_i32(rows, "shared rows")?,
+            tensor_ptr(&x, "moe input")?,
+            hidden.as_mut_ptr().cast(),
+        )
+    };
+    match status {
+        0 => {},
+        2 => return Ok(None),
+        _ => candle_core::bail!("crane_moe_up_sycl failed (status {status})"),
+    }
+    let status = unsafe {
+        crane_moe_down_sycl(
+            queue,
+            type_tag(down_ty),
+            dtype_tag(out_dtype)?,
+            tensor_ptr(down, "down experts")?,
+            down_stride,
+            tensor_ptr(&ids, "expert ids")?.cast(),
+            tensor_ptr(&wts, "expert weights")?.cast(),
+            to_i32(top_k, "top_k")?,
+            to_i32(cols, "down rows")?,
+            to_i32(rows, "down cols")?,
+            sh_down,
+            sh_logit.cast(),
+            hidden.as_ptr().cast(),
+            out.as_mut_ptr(),
+        )
+    };
+    if status != 0 {
+        candle_core::bail!("crane_moe_down_sycl failed (status {status})");
+    }
+    Ok(Some(Tensor::from_storage(
+        Storage::Sycl(SyclStorage::from_buffer(&dev, out, out_dtype, cols)),
+        (1, cols),
+        BackpropOp::none(),
+        false,
+    )))
+}
+
 /// Expand weight rows `row_start..row_start + n_rows` of a packed `[_, cols]`
 /// tensor into a dense `[n_rows, cols]` tensor of `dtype`.
 ///
@@ -353,4 +507,185 @@ fn launch_dequant(
         BackpropOp::none(),
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use candle_core::quantized::{GgmlDType, QTensor};
+    use candle_core::{DType, Device, Result, Tensor};
+
+    use crate::ops::fused_ops::moe_combine::moe_combine;
+    use crate::ops::fused_ops::swiglu::swiglu;
+    use crate::ops::fused_ops::topk_moe::{route_decode_sycl, topk_moe_routing};
+    use crate::quantized::iquant::{IQuantExperts, IQuantType};
+
+    const EXPERTS: usize = 16;
+    const ROWS: usize = 256;
+    const HIDDEN: usize = 512;
+
+    /// On `dev` itself: each `Device::new_sycl` has its own queue, unordered
+    /// with the others, so an upload through another would race the kernels.
+    fn experts(
+        ty: IQuantType,
+        dt: GgmlDType,
+        rows: usize,
+        cols: usize,
+        dev: &Device,
+    ) -> Result<IQuantExperts> {
+        let w = Tensor::randn(0f32, 0.05, (EXPERTS * rows, cols), &Device::Cpu)?;
+        let bytes = QTensor::quantize(&w, dt)?.data()?.to_vec();
+        IQuantExperts::new(ty, bytes, [EXPERTS, rows, cols], dev)
+    }
+
+    fn bits(t: &Tensor) -> Result<Vec<f32>> {
+        t.flatten_all()?.to_dtype(DType::F32)?.to_vec1()
+    }
+
+    /// The fused decode `MoE` kernels against the op chain they replace: the
+    /// routed experts bit for bit, the shared expert (float activations, where
+    /// the chain's Q8_0 mat-vec quantizes them) and the router to rounding.
+    #[test]
+    fn moe_decode_matches_op_chain() -> Result<()> {
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        let dev = Device::new_sycl(0)?;
+        let x = Tensor::randn(0f32, 1.0, (1, HIDDEN), &dev)?.to_dtype(DType::F16)?;
+        let xf = x.to_dtype(DType::F32)?;
+        let ids = Tensor::new(&[[3u32, 0, 7, 12]], &dev)?;
+        let wts = Tensor::new(&[[0.4f32, 0.3, 0.2, 0.1]], &dev)?;
+        let top_k = 4;
+        for ((gu_ty, gu_dt), (d_ty, d_dt)) in [
+            (
+                (IQuantType::Q4K, GgmlDType::Q4K),
+                (IQuantType::Q6K, GgmlDType::Q6K),
+            ),
+            (
+                (IQuantType::Q5K, GgmlDType::Q5K),
+                (IQuantType::Q5K, GgmlDType::Q5K),
+            ),
+        ] {
+            let (gate, up) = (
+                experts(gu_ty, gu_dt, ROWS, HIDDEN, &dev)?,
+                experts(gu_ty, gu_dt, ROWS, HIDDEN, &dev)?,
+            );
+            let down = experts(d_ty, d_dt, HIDDEN, ROWS, &dev)?;
+            let g = super::matvec_indexed(
+                &xf,
+                gate.packed(),
+                gu_ty,
+                &ids,
+                top_k,
+                ROWS,
+                HIDDEN,
+                DType::F32,
+            )?;
+            let u = super::matvec_indexed(
+                &xf,
+                up.packed(),
+                gu_ty,
+                &ids,
+                top_k,
+                ROWS,
+                HIDDEN,
+                DType::F32,
+            )?;
+            let h = swiglu(&g, &u)?;
+            let d =
+                super::matvec_indexed(&h, down.packed(), d_ty, &ids, 1, HIDDEN, ROWS, DType::F32)?;
+            let fused = |shared| {
+                super::moe_decode(
+                    &x,
+                    &ids,
+                    &wts,
+                    (gate.packed(), up.packed(), gu_ty),
+                    (down.packed(), d_ty),
+                    [ROWS, HIDDEN],
+                    shared,
+                    DType::F16,
+                )
+                .map(|o| o.expect("fused MoE should apply"))
+            };
+            let want = moe_combine(&d, None, &wts, DType::F16)?;
+            assert_eq!(
+                bits(&fused(None)?)?,
+                bits(&want)?,
+                "routed {gu_ty:?}/{d_ty:?}"
+            );
+
+            // A shared expert, against dequantized float matmuls.
+            let cpu = Device::Cpu;
+            let sgu = QTensor::quantize_onto(
+                &Tensor::randn(0f32, 0.05, (2 * ROWS, HIDDEN), &cpu)?,
+                GgmlDType::Q8_0,
+                &dev,
+            )?;
+            let sdown = QTensor::quantize_onto(
+                &Tensor::randn(0f32, 0.05, (HIDDEN, ROWS), &cpu)?,
+                GgmlDType::Q8_0,
+                &dev,
+            )?;
+            let logit = Tensor::new(&[0.7f32], &dev)?;
+            let got = fused(Some((
+                sgu.device_ptr()?.cast(),
+                sdown.device_ptr()?.cast(),
+                &logit,
+            )))?;
+            let gu = xf.matmul(&sgu.dequantize(&dev)?.t()?)?;
+            let sh = swiglu(&gu.narrow(1, 0, ROWS)?, &gu.narrow(1, ROWS, ROWS)?)?
+                .matmul(&sdown.dequantize(&dev)?.t()?)?;
+            let gate_w = 1.0 / (1.0 + (-0.7f64).exp());
+            let want = (moe_combine(&d, None, &wts, DType::F32)? + (sh * gate_w)?)?;
+            let (got, want) = (bits(&got)?, bits(&want)?);
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let diff = got
+                .iter()
+                .zip(&want)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                diff / scale < 3e-3,
+                "shared {gu_ty:?}/{d_ty:?}: rel diff {}",
+                diff / scale
+            );
+        }
+
+        // The router: logits to rounding, the same routing; twice per weight
+        // type, so the kernel's work-group counter must have reset itself. The
+        // F32 weight holds BF16 values, as GGUF routers do, so its BF16 copy
+        // gives the same products.
+        // Rows 3 and 10 are the same (scaled by 16, which keeps them BF16), so
+        // both are picked with equal logits: the lower index must come first.
+        let w = Tensor::randn(0f32, 0.05, (EXPERTS + 1, HIDDEN), &dev)?
+            .to_dtype(DType::BF16)?
+            .to_dtype(DType::F32)?;
+        let dup = (w.narrow(0, 3, 1)? * 16.0)?;
+        let w = w
+            .slice_assign(&[3..4, 0..HIDDEN], &dup)?
+            .slice_assign(&[10..11, 0..HIDDEN], &dup)?;
+        let logits = xf.matmul(&w.t()?)?;
+        let (want_ids, want_wts) = topk_moe_routing(&logits.narrow(1, 0, EXPERTS)?, top_k, true)?;
+        for w in [&w, &w.to_dtype(DType::BF16)?, &w, &w.to_dtype(DType::BF16)?] {
+            let (ids, wts, got) =
+                route_decode_sycl(&x, w, EXPERTS, top_k, true)?.expect("router should apply");
+            let (got, want) = (bits(&got)?, bits(&logits)?);
+            let diff = got
+                .iter()
+                .zip(&want)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(diff < 1e-4, "router logits differ by {diff}");
+            assert_eq!(ids.to_vec2::<u32>()?, want_ids.to_vec2::<u32>()?);
+            let ids = ids.to_vec2::<u32>()?;
+            let at = |e: u32| ids[0].iter().position(|&i| i == e);
+            assert!(
+                matches!((at(3), at(10)), (Some(a), Some(b)) if a < b),
+                "tie order {ids:?}"
+            );
+            let dw = bits(&wts)?
+                .iter()
+                .zip(&bits(&want_wts)?)
+                .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(dw < 1e-5, "routing weights differ by {dw}");
+        }
+        Ok(())
+    }
 }

@@ -1,4 +1,4 @@
-// Fused multi-token Gated Delta Net stages (bf16 activations, head dim 128).
+// Fused multi-token Gated Delta Net stages (bf16/f16 activations, head dim 128).
 //
 // The op-by-op path between the input projection and the output projection of
 // a GDN layer costs ~45 small launches for a short pass (a speculative-decoding
@@ -6,20 +6,21 @@
 // These three kernels replace it, reproducing the existing path's rounding
 // points exactly (they were aligned to Torch's bf16 autocast behaviour):
 //
-//   gdn_conv_silu_bf16     causal conv1d (kernel 4) + silu, with the new conv
+//   gdn_conv_silu_*        causal conv1d (kernel 4) + silu, with the new conv
 //                          state and an optional mid-sequence checkpoint
-//   gdn_prep_bf16          split Q|K|V, per-head L2 norm, 1/sqrt(K) scale,
+//   gdn_prep_*             split Q|K|V, per-head L2 norm, 1/sqrt(K) scale,
 //                          beta/g gates, and the [heads, S, dim] f32 layout the
 //                          recurrence kernel reads
-//   gdn_post_norm_bf16     recurrence output -> bf16 -> gated RMSNorm -> bf16
+//   gdn_post_norm_*        recurrence output -> T -> gated RMSNorm -> T, gated
+//                          by silu(z) (Qwen 3.5) or sigmoid(z) (Qwen4-Exp)
 //
 // gdn_prep and gdn_post_norm also have _f32 variants for single-token GGUF
-// decode, where every bf16 rounding point becomes a no-op.
+// decode, where every bf16 rounding point becomes a no-op. The f16 variants
+// (pre-sm_80 GPUs without bf16) round at the same points through f16.
 //
 // Every f32 mul/add that the Candle chain performs as a separate op is spelled
 // with __fmul_rn/__fadd_rn so nvcc cannot contract it into an FMA.
 
-#include <cuda_bf16.h>
 #include <math.h>
 
 #include "gdn_act.cuh"
@@ -27,24 +28,27 @@
 #define GDN_HEAD_DIM 128
 #define GDN_CONV_K 4
 
-__device__ __forceinline__ float bf16_round(float v) {
-    return __bfloat162float(__float2bfloat16_rn(v));
-}
-
 // Candle's f32 silu: x / (1 + exp(-x)).
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+// Candle's f32 sigmoid, spelled as its `recipg(1 + expg(-x))`: the reciprocal
+// is a double division rounded to float.
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    return (float)(1.0 / (double)(1.0f + expf(-x)));
+}
+
 // One thread per channel; the window of the last K inputs slides along time.
-// x: [S, C] (row stride xs), state: [C, K] bf16, w: [C, K] f32 (already rounded
-// through bf16 like the Candle path), y: [S, C] bf16, new_state/ckpt: [C, K].
+// x: [S, C] (row stride xs), state: [C, K] T, w: [C, K] f32 (already rounded
+// through T like the Candle path), y: [S, C] T, new_state/ckpt: [C, K].
 // `hidden[c, i]` is state[c, i] for i < K and x[i - K, c] after that; output t
 // reads hidden[t + 1 .. t + K].
-extern "C" __global__ void gdn_conv_silu_bf16(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ state,
-    const float* __restrict__ w, __nv_bfloat16* __restrict__ y,
-    __nv_bfloat16* __restrict__ new_state, __nv_bfloat16* __restrict__ ckpt,
+template <typename T>
+__device__ void gdn_conv_silu(
+    const T* __restrict__ x, const T* __restrict__ state,
+    const float* __restrict__ w, T* __restrict__ y,
+    T* __restrict__ new_state, T* __restrict__ ckpt,
     int S, int C, int xs, int ckpt_at, int fla_numerics) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -53,8 +57,8 @@ extern "C" __global__ void gdn_conv_silu_bf16(
     for (int j = 0; j < GDN_CONV_K; ++j) wk[j] = w[c * GDN_CONV_K + j];
 
     auto hidden = [&](int i) -> float {
-        return i < GDN_CONV_K ? __bfloat162float(state[c * GDN_CONV_K + i])
-                              : __bfloat162float(x[(size_t)(i - GDN_CONV_K) * xs + c]);
+        return i < GDN_CONV_K ? to_f(state[c * GDN_CONV_K + i])
+                              : to_f(x[(size_t)(i - GDN_CONV_K) * xs + c]);
     };
 
     float win[GDN_CONV_K];  // hidden[t + 1 .. t + K]
@@ -66,15 +70,15 @@ extern "C" __global__ void gdn_conv_silu_bf16(
 #pragma unroll
         for (int j = 1; j < GDN_CONV_K; ++j)
             acc = __fmaf_rn(hidden(t + 1 + j), wk[j], acc);
-        y[(size_t)t * C + c] = __float2bfloat16_rn(__fdividef(acc, 1.0f + __expf(-acc)));
+        y[(size_t)t * C + c] = from_f<T>(__fdividef(acc, 1.0f + __expf(-acc)));
         if (t == 0) {
 #pragma unroll
             for (int j = 0; j < GDN_CONV_K; ++j)
-                new_state[c * GDN_CONV_K + j] = __float2bfloat16_rn(hidden(S + j));
+                new_state[c * GDN_CONV_K + j] = from_f<T>(hidden(S + j));
             if (ckpt != nullptr) {
 #pragma unroll
                 for (int j = 0; j < GDN_CONV_K; ++j)
-                    ckpt[c * GDN_CONV_K + j] = __float2bfloat16_rn(hidden(ckpt_at + j));
+                    ckpt[c * GDN_CONV_K + j] = from_f<T>(hidden(ckpt_at + j));
             }
         }
         return;
@@ -85,8 +89,8 @@ extern "C" __global__ void gdn_conv_silu_bf16(
         float acc = __fmul_rn(win[0], wk[0]);
 #pragma unroll
         for (int j = 1; j < GDN_CONV_K; ++j) acc = fla_numerics ? __fmaf_rn(win[j], wk[j], acc) : __fadd_rn(acc, __fmul_rn(win[j], wk[j]));
-        float r = fla_numerics ? acc : bf16_round(acc);  // .to_dtype(bf16) before the activation
-        y[(size_t)t * C + c] = __float2bfloat16_rn(fla_numerics ? __fdividef(r, 1.0f + __expf(-r)) : silu_f32(r));
+        float r = fla_numerics ? acc : to_f(from_f<T>(acc));  // .to_dtype(T) before the activation
+        y[(size_t)t * C + c] = from_f<T>(fla_numerics ? __fdividef(r, 1.0f + __expf(-r)) : silu_f32(r));
         // Slide the window to hidden[t + 2 .. t + K + 1]; the last step has no
         // next output, so don't read past the end of x.
 #pragma unroll
@@ -96,11 +100,11 @@ extern "C" __global__ void gdn_conv_silu_bf16(
     // New state = hidden[S .. S + K).
 #pragma unroll
     for (int k = 0; k < GDN_CONV_K; ++k)
-        new_state[c * GDN_CONV_K + k] = __float2bfloat16_rn(hidden(S + k));
+        new_state[c * GDN_CONV_K + k] = from_f<T>(hidden(S + k));
     if (ckpt != nullptr) {
 #pragma unroll
         for (int k = 0; k < GDN_CONV_K; ++k)
-            ckpt[c * GDN_CONV_K + k] = __float2bfloat16_rn(hidden(ckpt_at + k));
+            ckpt[c * GDN_CONV_K + k] = from_f<T>(hidden(ckpt_at + k));
     }
 }
 
@@ -177,13 +181,13 @@ __device__ void gdn_prep(
 
 // Recurrence output y [H, len, 128] f32 (tokens t0 .. t0+len) -> out [S, H*128] bf16:
 //   x = bf16(y); n = bf16(rms_norm(x) in the ordered-f32 layout); w' = bf16(n * w);
-//   out = bf16(w' * silu(z))
+//   out = bf16(w' * act(z)), act = sigmoid if `sigmoid_gate`, else silu
 // rms_norm uses the `rms_norm_f32_ordered` lane layout (lane*4 + j).
 template <typename T>
 __device__ void gdn_post_norm(
     const float* __restrict__ y, const T* __restrict__ z,
     const float* __restrict__ w, T* __restrict__ out, int t0, int len, int H,
-    int zs, float eps) {
+    int zs, float eps, int sigmoid_gate) {
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     int warps = blockDim.x >> 5;
@@ -209,7 +213,8 @@ __device__ void gdn_post_norm(
         int col = lane * 4 + j;
         float normalized = to_f(from_f<T>(__fmul_rn(xv[j], inv)));
         float weighted = to_f(from_f<T>(__fmul_rn(normalized, w[col])));
-        float gate = silu_f32(to_f(zrow[col]));
+        float zv = to_f(zrow[col]);
+        float gate = sigmoid_gate ? sigmoid_f32(zv) : silu_f32(zv);
         out[(size_t)t * H * GDN_HEAD_DIM + hv * GDN_HEAD_DIM + col] =
             from_f<T>(__fmul_rn(weighted, gate));
     }
@@ -219,8 +224,8 @@ __device__ void gdn_post_norm(
     extern "C" __global__ void gdn_post_norm_##NAME(                              \
         const float* __restrict__ y, const T* __restrict__ z,                     \
         const float* __restrict__ w, T* __restrict__ out, int t0, int len, int H, \
-        int zs, float eps) {                                                      \
-        gdn_post_norm<T>(y, z, w, out, t0, len, H, zs, eps);                      \
+        int zs, float eps, int sigmoid_gate) {                                    \
+        gdn_post_norm<T>(y, z, w, out, t0, len, H, zs, eps, sigmoid_gate);        \
     }
 
 #define GDN_PREP_KERNEL(T, NAME)                                                              \
@@ -235,7 +240,20 @@ __device__ void gdn_post_norm(
             num_k, vpg, order, key_dim, C, as_, bs_, scale, fla_numerics, decode);            \
     }
 
+#define GDN_CONV_KERNEL(T, NAME)                                                       \
+    extern "C" __global__ void gdn_conv_silu_##NAME(                                   \
+        const T* __restrict__ x, const T* __restrict__ state,                          \
+        const float* __restrict__ w, T* __restrict__ y, T* __restrict__ new_state,     \
+        T* __restrict__ ckpt, int S, int C, int xs, int ckpt_at, int fla_numerics) {   \
+        gdn_conv_silu<T>(x, state, w, y, new_state, ckpt, S, C, xs, ckpt_at,           \
+            fla_numerics);                                                             \
+    }
+
+GDN_CONV_KERNEL(__nv_bfloat16, bf16)
+GDN_CONV_KERNEL(__half, f16)
 GDN_PREP_KERNEL(float, f32)
 GDN_PREP_KERNEL(__nv_bfloat16, bf16)
+GDN_PREP_KERNEL(__half, f16)
 GDN_POSTNORM_KERNEL(float, f32)
 GDN_POSTNORM_KERNEL(__nv_bfloat16, bf16)
+GDN_POSTNORM_KERNEL(__half, f16)

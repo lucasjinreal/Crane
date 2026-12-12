@@ -28,6 +28,9 @@ SOFTWARE.
 #include <cuda_bf16.h>
 #include <mma.h>
 #include <math.h>
+// BF16 WMMA/mma.sync need sm_80+. For older targets this module compiles
+// empty; `chunked_fla::supported` keeps the host from loading it there.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 using BF = __nv_bfloat16;
 namespace wm = nvcuda::wmma;
 
@@ -601,3 +604,4 @@ extern "C" __global__ void gdn_fla_output_reg(const BF* __restrict__ q,const BF*
         }
     }
 }
+#endif // __CUDA_ARCH__ >= 800

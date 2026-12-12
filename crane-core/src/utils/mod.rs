@@ -48,6 +48,46 @@ pub fn cuda_is_available() -> bool {
     candle_cuda_is_available()
 }
 
+/// Whether `device` is a CUDA device that can compute in BF16: compute
+/// capability >= 8.0. candle builds its BF16 kernels only for sm_80+, so on
+/// older GPUs (e.g. V100, sm_70) every BF16 op fails to load; use F16 there.
+#[must_use]
+pub fn cuda_has_bf16(device: &Device) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute_enum as Attr;
+        device.as_cuda_device().is_ok_and(|dev| {
+            dev.cuda_stream()
+                .context()
+                .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .is_ok_and(|major| major >= 8)
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
+/// Turn off candle's per-tensor CUDA event tracking (cudarc records and waits
+/// on an event around every tensor access, for multi-stream safety). A model
+/// that issues all its work on the device's single stream gets its ordering
+/// from the stream, so the events are pure overhead: thousands of driver calls
+/// per decoded token (~6.5k on Qwen4-35B-A3B). No-op off CUDA.
+pub fn disable_cuda_event_tracking(device: &Device) {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = device
+        && dev.is_event_tracking()
+    {
+        // Safety: callers issue all of the model's work on the device's single
+        // stream, so ordering is already guaranteed without events.
+        unsafe { dev.disable_event_tracking() };
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = device;
+}
+
 /// Adds ROCm/HIP and SYCL device detection to `Device`.
 pub trait DeviceExt {
     /// Returns `true` if this device is a ROCm/HIP device.

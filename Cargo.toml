@@ -45,6 +45,9 @@ objc2-metal = { version = "0.3.2" }
 candle-core-sycl = { package = "candle-core", git = "https://github.com/Hahihula/candle", branch = "sycle-support" }
 candle-nn-sycl = { package = "candle-nn", git = "https://github.com/Hahihula/candle", branch = "sycle-support" }
 candle-transformers-sycl = { package = "candle-transformers", git = "https://github.com/Hahihula/candle", branch = "sycle-support" }
+# Not used from Rust: a direct dependency so crane-core's build script gets the
+# kernel library's directory (`links` metadata reaches direct dependents only).
+candle-sycl-kernels = { git = "https://github.com/Hahihula/candle", branch = "sycle-support" }
 
 # AMD ROCm/HIP backend fork (adds a `rocm` candle feature). Remove once ROCm
 # support merges into candle main.

@@ -1,7 +1,7 @@
 //! Top-level `GatedDeltaNet` layer: orchestrates input projection, causal
 //! `Conv1D`, gated delta rule recurrence, gated `RMSNorm`, and output projection.
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
 use candle_core::DType;
 use candle_core::{Module, Result, Tensor};
 use candle_nn::VarBuilder;
@@ -43,8 +43,8 @@ struct GdnDerived {
     gates: GdnGateConsts,
     /// The `[head_k_dim]` scale vector for the fused Q/K L2 norm.
     l2_alpha: Tensor,
-    /// Weights pre-rounded for the fused path (CUDA, Metal).
-    #[cfg(any(feature = "cuda", feature = "metal"))]
+    /// Weights pre-rounded for the fused path (CUDA, Metal, SYCL decode).
+    #[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
     fused: Option<FusedConsts>,
 }
 
@@ -52,7 +52,7 @@ struct GdnDerived {
 /// conv and norm weights through the activation dtype (bf16 on CUDA, the model
 /// dtype on Metal) on every call; doing it here is the same arithmetic without
 /// the per-call launches.
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
 struct FusedConsts {
     /// `conv1d.weight` as `[conv_dim, kernel]` f32 (via the activation dtype).
     conv_w: Tensor,
@@ -65,7 +65,7 @@ struct FusedConsts {
     norm_w_f32: Tensor,
 }
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
 impl FusedConsts {
     /// The conv and norm weights matching the activation dtype `act`.
     fn weights(&self, act: DType) -> (&Tensor, &Tensor) {
@@ -201,17 +201,49 @@ impl GatedDeltaNet {
     ) -> Result<GdnInputProjection> {
         use super::projection::GdnPart;
 
-        let [qkv, z, b, a] = ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"]
-            .map(|n| format!("{prefix}.{n}.weight"));
+        let [qkv, z, b, a, qkvz, ba] = [
+            "attn_qkv",
+            "attn_gate",
+            "ssm_beta",
+            "ssm_alpha",
+            // Newer converters (the Qwen4 release) store the fused pairs
+            // themselves, rows in the same order as `linear_fused` stacks them.
+            "attn_qkv_gate",
+            "ssm_beta_alpha",
+        ]
+        .map(|n| format!("{prefix}.{n}.weight"));
         let mut groups = Vec::with_capacity(3);
-        match gg.linear_fused(&[&qkv, &z])? {
-            Some(l) => groups.push((l, vec![GdnPart::Qkv, GdnPart::Z])),
-            None => {
-                groups.push((gg.linear(&qkv)?, vec![GdnPart::Qkv]));
-                groups.push((gg.linear(&z)?, vec![GdnPart::Z]));
-            },
+        if gg.contains_tensor(&qkvz) {
+            groups.push((gg.linear(&qkvz)?, vec![GdnPart::Qkv, GdnPart::Z]));
+        } else {
+            match gg.linear_fused(&[&qkv, &z])? {
+                Some(l) => groups.push((l, vec![GdnPart::Qkv, GdnPart::Z])),
+                None => {
+                    groups.push((gg.linear(&qkv)?, vec![GdnPart::Qkv]));
+                    groups.push((gg.linear(&z)?, vec![GdnPart::Z]));
+                },
+            }
         }
-        let ba = Tensor::cat(&[gg.dequant_tensor(&b)?, gg.dequant_tensor(&a)?], 0)?;
+        // On SYCL the single-row mat-vec's arithmetic per row does not depend
+        // on the matrix's height, so the reason above does not hold: β/α go
+        // into the `qkv_gate` mat-vec, saving a dense GEMM launch per layer.
+        #[allow(unused_imports)]
+        use crate::utils::DeviceExt as _;
+        if gg.device().is_sycl()
+            && gg.contains_tensor(&qkvz)
+            && gg.contains_tensor(&ba)
+            && let Some(all) = gg.linear_fused(&[&qkvz, &ba])?
+        {
+            return Ok(GdnInputProjection::Fused(vec![(
+                all,
+                vec![GdnPart::Qkv, GdnPart::Z, GdnPart::B, GdnPart::A],
+            )]));
+        }
+        let ba = if gg.contains_tensor(&ba) {
+            gg.dequant_tensor(&ba)?
+        } else {
+            Tensor::cat(&[gg.dequant_tensor(&b)?, gg.dequant_tensor(&a)?], 0)?
+        };
         groups.push((
             LinearLayer::Standard(candle_nn::Linear::new(ba, None)),
             vec![GdnPart::B, GdnPart::A],
@@ -240,19 +272,27 @@ impl GatedDeltaNet {
     ) -> Result<Self> {
         // `conv1d_weight` is the dtype/device witness: it is always present and
         // always carries the model's compute dtype on both load paths.
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
         let fused = {
             let device = conv1d_weight.device();
-            // CUDA's fused pass is bf16-only; Metal's runs in the model dtype.
+            // CUDA's fused pass runs in bf16, or in f16 for f16 models and on
+            // GPUs without bf16 kernels (pre-sm_80); Metal's runs in the model
+            // dtype.
             let act = if device.is_cuda() {
-                Some(DType::BF16)
-            } else if device.is_metal() {
+                let f16 =
+                    conv1d_weight.dtype() == DType::F16 || !crate::utils::cuda_has_bf16(device);
+                Some(if f16 { DType::F16 } else { DType::BF16 })
+            } else if device.is_metal() || device.is_sycl() {
                 Some(conv1d_weight.dtype())
             } else {
                 None
             };
+            // CUDA's and SYCL's kernels gate with silu or sigmoid, Metal's with silu.
+            let gate_fused = norm.activation() == super::norm::GateActivation::Silu
+                || device.is_cuda()
+                || device.is_sycl();
             match act {
-                Some(act) if norm.activation() == super::norm::GateActivation::Silu => {
+                Some(act) if gate_fused => {
                     let via = |t: &Tensor| t.to_dtype(act)?.to_dtype(DType::F32)?.contiguous();
                     #[cfg(feature = "cuda")]
                     let exact = |t: &Tensor| t.to_dtype(DType::F32)?.contiguous();
@@ -275,7 +315,7 @@ impl GatedDeltaNet {
                 conv1d_weight.dtype(),
                 conv1d_weight.device(),
             )?,
-            #[cfg(any(feature = "cuda", feature = "metal"))]
+            #[cfg(any(feature = "cuda", feature = "metal", feature = "sycl"))]
             fused,
         };
         Ok(Self {
@@ -334,6 +374,16 @@ impl GatedDeltaNet {
                 cache.save_checkpoint()?;
             }
             return Ok(out);
+        }
+
+        // SYCL single-token decode: conv, recurrence and gated norm in one
+        // launch, leaving only the output projection.
+        #[cfg(all(feature = "sycl", not(feature = "cuda"), not(feature = "rocm")))]
+        if let Some(out) = self.decode_sycl(&projected, dims, cache, batch_size, seq_len, split)? {
+            if ckpt.is_some_and(|p| p >= seq_len) {
+                cache.save_checkpoint()?;
+            }
+            return timed(Span::GdnFinish, || self.out_proj.forward(&out));
         }
 
         // 2. Causal Conv1D over [Q|K|V].
@@ -477,7 +527,7 @@ impl GatedDeltaNet {
         })
     }
 
-    /// The fused path on CUDA (BF16, or F32 single-token; decode opt-in),
+    /// The fused path on CUDA (BF16/F16, or F32 single-token; decode opt-in),
     /// any pass on Metal;
     /// `split` is the speculative-decoding checkpoint position
     /// (`0 < p < seq_len`).
@@ -563,6 +613,7 @@ impl GatedDeltaNet {
                     t0,
                     len,
                     h,
+                    self.norm.activation(),
                 )?;
             }
             let out = gf::post_out_tensor(out_buf, &x2, seq_len, h)?.reshape((
@@ -643,12 +694,69 @@ impl GatedDeltaNet {
                     t0,
                     len,
                     h,
+                    self.norm.activation(),
                 )
             })?;
         }
         let out =
             gf::post_out_tensor(out_buf, &x2, seq_len, h)?.reshape((1, seq_len, dims.value_dim))?;
         timed(Span::GdnFinish, || self.out_proj.forward(&out))
+    }
+
+    /// [`super::sycl_backend::gdn_decode_sycl`] for one token of one
+    /// sequence, updating `cache`; `None` (nothing done) where it does not
+    /// apply.
+    #[cfg(all(feature = "sycl", not(feature = "cuda"), not(feature = "rocm")))]
+    fn decode_sycl(
+        &self,
+        projected: &super::projection::GdnProjection,
+        dims: &GdnDims,
+        cache: &mut GdnLayerCache,
+        batch_size: usize,
+        seq_len: usize,
+        split: Option<usize>,
+    ) -> Result<Option<Tensor>> {
+        use crate::utils::prof::{Span, timed};
+        let Some(fused) = &self.derived.fused else {
+            return Ok(None);
+        };
+        if batch_size != 1
+            || seq_len != 1
+            || split.is_some()
+            || cache.fla_numerics
+            || !cache.conv_state.device().is_sycl()
+            || std::env::var("CRANE_GDN_PORTABLE").is_ok()
+        {
+            return Ok(None);
+        }
+        let qkv = projected.conv_input(dims, batch_size, seq_len)?;
+        if cache.conv_state.dtype() != qkv.dtype() {
+            cache.conv_state = cache.conv_state.to_dtype(qkv.dtype())?;
+        }
+        let (conv_w, norm_w) = fused.weights(qkv.dtype());
+        let inputs = super::sycl_backend::DecodeInputs {
+            qkv: &qkv,
+            a: &projected.a,
+            b: &projected.b,
+            z: &projected.z,
+            conv_state: &cache.conv_state,
+            state: &cache.recurrent_state,
+            conv_w,
+            norm_w,
+            neg_exp_a_log: &self.derived.gates.neg_exp_a_log,
+            dt_bias: &self.derived.gates.dt_bias,
+            eps: self.norm.eps(),
+            sigmoid_gate: self.norm.activation() == super::norm::GateActivation::Sigmoid,
+        };
+        let Some((y, conv_state, state)) = timed(Span::GdnRecur, || {
+            super::sycl_backend::gdn_decode_sycl(&inputs, dims)
+        })?
+        else {
+            return Ok(None);
+        };
+        cache.conv_state = conv_state;
+        cache.recurrent_state = state;
+        Ok(Some(y))
     }
 
     fn finish_forward(

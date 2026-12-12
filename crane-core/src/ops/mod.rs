@@ -16,6 +16,8 @@
 //! first use.
 
 pub mod arg_reduce;
+#[cfg(all(feature = "sycl", not(any(feature = "cuda", feature = "rocm"))))]
+pub mod attn_sycl;
 pub mod biased_linear;
 #[cfg(any(feature = "flash-attn", feature = "flash-inference"))]
 pub mod flash_split;
@@ -43,3 +45,5 @@ pub use linear::{LinearLayer, QuantizationDType};
 
 #[cfg(feature = "cuda")]
 pub mod cuda_graph;
+#[cfg(feature = "sycl")]
+pub mod sycl_graph;

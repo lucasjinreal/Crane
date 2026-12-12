@@ -1,5 +1,6 @@
-// Single-token GDN convolution + SiLU. The BF16 kernel preserves the reference's
-// BF16 rounding; the F32 kernel (GGUF decode) rounds nothing through BF16.
+// Single-token GDN convolution + SiLU. The BF16/F16 kernels preserve the
+// reference's rounding through the activation dtype; the F32 kernel (GGUF
+// decode) rounds nothing.
 
 #include <math.h>
 
@@ -33,10 +34,9 @@ __device__ void gdn_decode_conv_silu(
     const float p2 = __fmul_rn(x2, weights[base + 2]);
     const float p3 = __fmul_rn(x3, weights[base + 3]);
 
-    const float sum02 = __fadd_rn(p0, p2);
-    const float sum13 = __fadd_rn(p1, p3);
-
-    const float sum = __fadd_rn(sum02, sum13);
+    // Left to right, as Candle's `sum_keepdim` over the 4 taps (the op chain's
+    // decode path) and the multi-token `gdn_conv_silu` add them.
+    const float sum = __fadd_rn(__fadd_rn(__fadd_rn(p0, p1), p2), p3);
 
     // Round like the activation dtype before the FP32 SiLU (a no-op for F32).
     const float value = to_f(from_f<T>(sum));
@@ -63,3 +63,4 @@ __device__ void gdn_decode_conv_silu(
 
 DECODE_CONV_KERNEL(float, f32)
 DECODE_CONV_KERNEL(__nv_bfloat16, bf16)
+DECODE_CONV_KERNEL(__half, f16)

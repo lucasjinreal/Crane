@@ -156,15 +156,13 @@ faster at decode than the op-by-op path.
   paired with an older `libze1` (e.g. Ubuntu 24.04's stock 1.16.1) segfaults
   during enumeration rather than working or failing cleanly — bump the four
   version build args together, never independently.
-- **oneAPI 2026.x defaults to the Level-Zero V2 adapter**, which fails on the
-  first kernel submission from an in-order USM queue on Battlemage with
-  `UR_RESULT_ERROR_UNSUPPORTED_FEATURE` (44). It reproduces with a bare 10-line
-  SYCL program, so it is an adapter/driver limitation.
-  `crane_core::utils::sycl_env::ensure_sycl_runtime_env` sets
-  `UR_LOADER_USE_LEVEL_ZERO_V2=0` automatically (forcing the legacy adapter)
-  before anything touches SYCL, so this needs no manual step; set it yourself
-  before launching if you're driving the SYCL runtime some other way (e.g. a
-  bare `sycl-ls`).
+- **Crane runs on the Level-Zero V2 adapter** (the oneAPI 2026.x default).
+  Older compute runtimes failed the first kernel submission from an in-order
+  USM queue on Battlemage under V2 with `UR_RESULT_ERROR_UNSUPPORTED_FEATURE`
+  (44); 26.31 and newer (this image pins 26.35) work, and V2's lower
+  per-launch cost is worth ~20% decode speed on Qwen4-35B-A3B. On an older
+  runtime, set `UR_LOADER_USE_LEVEL_ZERO_V2=0` to fall back to the legacy
+  adapter.
 - **Resizable BAR must be on.** Without it the compute runtime does not
   enumerate the GPU at all — `sycl-ls` shows only the CPU device and warns
   `Resizable BAR not detected`. Check with `lspci -v -s <bus> | grep "Memory at"`
