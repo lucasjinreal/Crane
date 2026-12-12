@@ -172,6 +172,28 @@ mod metal_impl {
     }
 }
 
+/// One decode token's router and routing in a single SYCL launch: the
+/// logits `w . x` for every row of the F32 or BF16 router weight `w`
+/// (`[n_rows, hidden]`), then [`topk_moe_routing`] over the first `n_experts` of them.
+/// `x` is the token's `[1, hidden]` (or `[hidden]`) activation, F32 or F16.
+/// Returns `(ids [1, top_k] U32, weights [1, top_k] F32, logits [n_rows]
+/// F32)`; rows past `n_experts` (a folded shared-expert gate) are left in
+/// `logits`. `None` where the kernel does not apply.
+///
+/// # Errors
+///
+/// Returns an error if the launch fails.
+#[cfg(feature = "sycl")]
+pub fn route_decode_sycl(
+    x: &Tensor,
+    w: &Tensor,
+    n_experts: usize,
+    top_k: usize,
+    norm_topk_prob: bool,
+) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+    sycl_impl::route_decode(x, w, n_experts, top_k, norm_topk_prob)
+}
+
 #[cfg(feature = "sycl")]
 mod sycl_impl {
     //! Launcher for `crane_topk_moe_sycl` (`kernels/sycl/fused_ops.cpp`),
@@ -184,6 +206,22 @@ mod sycl_impl {
 
     // libcrane_gdn_sycl.so — linked by build.rs when `--features sycl`.
     unsafe extern "C" {
+        fn crane_moe_route_sycl(
+            queue: *mut c_void,
+            x_dtype: i32,
+            x: *const c_void,
+            w_dtype: i32,
+            w: *const c_void,
+            n_rows: i32,
+            hidden: i32,
+            logits: *mut f32,
+            done: *mut u32,
+            n_experts: i32,
+            top_k: i32,
+            norm_topk: i32,
+            out_ids: *mut u32,
+            out_weights: *mut f32,
+        ) -> i32;
         fn crane_topk_moe_sycl(
             queue: *mut c_void,
             logits: *const f32,
@@ -245,6 +283,106 @@ mod sycl_impl {
             )
         };
         Ok((wrap(ids, DType::U32), wrap(weights, DType::F32)))
+    }
+
+    /// The device's zeroed work-group counter for `crane_moe_route_sycl`,
+    /// which leaves it zeroed: one per queue serves every layer, since an
+    /// in-order queue never runs two of the kernels at once.
+    fn route_counter(dev: &candle_core::SyclDevice) -> Result<Tensor> {
+        use std::sync::{Mutex, OnceLock};
+        static COUNTERS: OnceLock<Mutex<Vec<(usize, Tensor)>>> = OnceLock::new();
+        let key = dev.queue().native_ptr() as usize;
+        let mut counters = COUNTERS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .map_err(|_| candle_core::Error::Msg("route counter lock poisoned".into()))?;
+        if let Some((_, t)) = counters.iter().find(|(k, _)| *k == key) {
+            return Ok(t.clone());
+        }
+        let t = Tensor::zeros(1, DType::U32, &candle_core::Device::Sycl(dev.clone()))?;
+        counters.push((key, t.clone()));
+        Ok(t)
+    }
+
+    pub fn route_decode(
+        x: &Tensor,
+        w: &Tensor,
+        n_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+    ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        let x_dtype = match x.dtype() {
+            DType::F32 => 0,
+            DType::F16 => 1,
+            _ => return Ok(None),
+        };
+        let w_dtype = match w.dtype() {
+            DType::F32 => 0,
+            DType::BF16 => 1,
+            _ => return Ok(None),
+        };
+        let (n_rows, hidden) = w.dims2()?;
+        if x.elem_count() != hidden || !x.device().is_sycl() {
+            return Ok(None);
+        }
+        let x = x.contiguous()?;
+        let w = w.contiguous()?;
+        let dev = x.device().as_sycl_device()?.clone();
+        let int = |n: usize| {
+            i32::try_from(n).map_err(|_| candle_core::Error::Msg(format!("{n} exceeds i32")))
+        };
+        let counter = route_counter(&dev)?;
+        let ptr = |t: &Tensor| -> Result<*mut c_void> {
+            let (s, l) = t.storage_and_layout();
+            match &*s {
+                Storage::Sycl(st) => Ok(unsafe {
+                    st.buf()
+                        .as_mut_ptr()
+                        .byte_add(l.start_offset() * t.dtype().size_in_bytes())
+                }),
+                _ => candle_core::bail!("route_decode: tensors must be on sycl"),
+            }
+        };
+        let logits = dev.alloc_bytes(n_rows * DType::F32.size_in_bytes())?;
+        let ids = dev.alloc_bytes(top_k * DType::U32.size_in_bytes())?;
+        let weights = dev.alloc_bytes(top_k * DType::F32.size_in_bytes())?;
+        let status = unsafe {
+            crane_moe_route_sycl(
+                dev.queue().native_ptr(),
+                x_dtype,
+                ptr(&x)?.cast_const(),
+                w_dtype,
+                ptr(&w)?.cast_const(),
+                int(n_rows)?,
+                int(hidden)?,
+                logits.as_mut_ptr().cast::<f32>(),
+                ptr(&counter)?.cast::<u32>(),
+                int(n_experts)?,
+                int(top_k)?,
+                i32::from(norm_topk_prob),
+                ids.as_mut_ptr().cast::<u32>(),
+                weights.as_mut_ptr().cast::<f32>(),
+            )
+        };
+        match status {
+            0 => {},
+            2 => return Ok(None),
+            _ => candle_core::bail!("crane_moe_route_sycl failed (status {status})"),
+        }
+        let wrap = |buf, dtype, shape: &[usize]| {
+            let n = shape.iter().product();
+            Tensor::from_storage(
+                Storage::Sycl(SyclStorage::from_buffer(&dev, buf, dtype, n)),
+                shape,
+                BackpropOp::none(),
+                false,
+            )
+        };
+        Ok(Some((
+            wrap(ids, DType::U32, &[1, top_k]),
+            wrap(weights, DType::F32, &[1, top_k]),
+            wrap(logits, DType::F32, &[n_rows]),
+        )))
     }
 }
 

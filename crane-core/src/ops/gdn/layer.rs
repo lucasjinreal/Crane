@@ -225,6 +225,21 @@ impl GatedDeltaNet {
                 },
             }
         }
+        // On SYCL the single-row mat-vec's arithmetic per row does not depend
+        // on the matrix's height, so the reason above does not hold: β/α go
+        // into the `qkv_gate` mat-vec, saving a dense GEMM launch per layer.
+        #[allow(unused_imports)]
+        use crate::utils::DeviceExt as _;
+        if gg.device().is_sycl()
+            && gg.contains_tensor(&qkvz)
+            && gg.contains_tensor(&ba)
+            && let Some(all) = gg.linear_fused(&[&qkvz, &ba])?
+        {
+            return Ok(GdnInputProjection::Fused(vec![(
+                all,
+                vec![GdnPart::Qkv, GdnPart::Z, GdnPart::B, GdnPart::A],
+            )]));
+        }
         let ba = if gg.contains_tensor(&ba) {
             gg.dequant_tensor(&ba)?
         } else {

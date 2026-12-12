@@ -44,3 +44,5 @@ pub use linear::LinearLayer;
 
 #[cfg(feature = "cuda")]
 pub mod cuda_graph;
+#[cfg(feature = "sycl")]
+pub mod sycl_graph;

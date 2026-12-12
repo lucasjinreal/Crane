@@ -24,6 +24,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdio>
+#include <cstring>
 
 #include "iq_grids.h"
 
@@ -333,6 +334,165 @@ void dequant_launch(sycl::queue &q, const uint8_t *packed, size_t expert_stride,
   });
 }
 
+// ---- Decode MoE (one token), routed and shared experts fused --------------
+// `moe_up_launch` and `moe_down_launch` replace the routed gate / up / down
+// `matvec_launch`es, their SwiGLU and the combine, and the shared expert's
+// two mat-vecs and SwiGLU. Routed experts keep `matvec_launch`'s arithmetic
+// (lane-strided chunks, a sub-group reduction, f32 throughout) and the
+// SwiGLU / combine formulas of `fused_ops.cpp`, so their part of the output
+// is unchanged. The shared expert is Q8_0 in the candle fork's device layout
+// (a tensor's `32 * n_blocks` quants, then its `n_blocks` f16 scales),
+// dotted against float activations.
+
+// Q8_0 chunk `blk` (32 values) of a tensor in the fork's device layout.
+inline void decode32_q8_0(const uint8_t *qs, const sycl::half *d, size_t blk, float *w) {
+  const float scale = static_cast<float>(d[blk]);
+  const auto *src = reinterpret_cast<const sycl::int4 *>(qs + blk * 32);
+  int8_t q[32];
+  const sycl::int4 lo = src[0], hi = src[1];
+  std::memcpy(q, &lo, 16);
+  std::memcpy(q + 16, &hi, 16);
+  for (int j = 0; j < 32; ++j) {
+    w[j] = scale * float(q[j]);
+  }
+}
+
+inline float silu_mul(float g, float u) {
+  const float silu = g / (1.0f + sycl::exp(-g));
+  return silu * u;
+}
+
+// `hidden[p, r] = silu(gate_e[r] . x) * (up_e[r] . x)` for the `top_k` routed
+// pairs `p` (expert `e = ids[p]`, `rows` rows each), then the shared expert as
+// pair `top_k`: rows `r` and `s_rows + r` of its `[2 * s_rows, cols]` Q8_0
+// gate-up matrix `sh` (none when null). `hidden` is f32 `[top_k * rows +
+// s_rows]`.
+template <int TY, typename X>
+void moe_up_launch(sycl::queue &q, const uint8_t *gate, const uint8_t *up, size_t expert_stride,
+                   const uint32_t *ids, int top_k, int rows, int cols, const uint8_t *sh,
+                   int s_rows, const X *x, float *hidden) {
+  const size_t rb = row_bytes<TY>(cols);
+  const int chunks = cols / 32;
+  const int pairs = top_k + (sh != nullptr ? 1 : 0);
+  const int max_rows = sycl::max(rows, sh != nullptr ? s_rows : 0);
+  const size_t row_groups = size_t((max_rows + ROWS_PER_WG - 1) / ROWS_PER_WG);
+  const size_t sh_blocks = size_t(2) * s_rows * chunks;
+  const auto *sh_d =
+      sh != nullptr ? reinterpret_cast<const sycl::half *>(sh + sh_blocks * 32) : nullptr;
+  q.parallel_for(
+      sycl::nd_range<2>({size_t(pairs), row_groups * ROWS_PER_WG * SG}, {1, ROWS_PER_WG * SG}),
+      [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int p = int(it.get_global_id(0));
+        const int row = int(it.get_group(1)) * ROWS_PER_WG + int(sg.get_group_linear_id());
+        const bool shared = p == top_k;
+        // Uniform across the sub-group, so the reductions below stay legal.
+        if (row >= (shared ? s_rows : rows)) {
+          return;
+        }
+        const int lane = int(sg.get_local_linear_id());
+        float acc_g = 0.f, acc_u = 0.f;
+        float w[32];
+        if (!shared) {
+          const size_t expert = size_t(ids[p]);
+          const uint8_t *gr = gate + expert * expert_stride + size_t(row) * rb;
+          const uint8_t *ur = up + expert * expert_stride + size_t(row) * rb;
+          for (int c = lane; c < chunks; c += SG) {
+            const X *xc = x + 32 * c;
+            decode32<TY>(gr, c, w);
+            for (int j = 0; j < 32; ++j) {
+              acc_g += w[j] * static_cast<float>(xc[j]);
+            }
+            decode32<TY>(ur, c, w);
+            for (int j = 0; j < 32; ++j) {
+              acc_u += w[j] * static_cast<float>(xc[j]);
+            }
+          }
+        } else {
+          for (int c = lane; c < chunks; c += SG) {
+            const X *xc = x + 32 * c;
+            decode32_q8_0(sh, sh_d, size_t(row) * chunks + c, w);
+            for (int j = 0; j < 32; ++j) {
+              acc_g += w[j] * static_cast<float>(xc[j]);
+            }
+            decode32_q8_0(sh, sh_d, size_t(s_rows + row) * chunks + c, w);
+            for (int j = 0; j < 32; ++j) {
+              acc_u += w[j] * static_cast<float>(xc[j]);
+            }
+          }
+        }
+        acc_g = sycl::reduce_over_group(sg, acc_g, sycl::plus<float>());
+        acc_u = sycl::reduce_over_group(sg, acc_u, sycl::plus<float>());
+        if (lane == 0) {
+          hidden[size_t(p) * rows + row] = silu_mul(acc_g, acc_u);
+        }
+      });
+}
+
+// `out[h] = sum_k wts[k] * (down_e[h] . hidden[k])` over the `top_k` routed
+// pairs (expert `e = ids[k]`, `cols`-wide rows), rounded to `O`, plus
+// `sigmoid(logit) * (sh[h] . hidden[top_k])` for the shared expert's
+// `[out_rows, s_cols]` Q8_0 down projection `sh` (none when null), rounded
+// as `crane_moe_combine_sycl` does.
+template <int TY, typename O>
+void moe_down_launch(sycl::queue &q, const uint8_t *down, size_t expert_stride,
+                     const uint32_t *ids, const float *wts, int top_k, int out_rows, int cols,
+                     const uint8_t *sh, int s_cols, const float *logit, const float *hidden,
+                     O *out) {
+  const size_t rb = row_bytes<TY>(cols);
+  const int chunks = cols / 32;
+  const int s_chunks = s_cols / 32;
+  const size_t row_groups = size_t((out_rows + ROWS_PER_WG - 1) / ROWS_PER_WG);
+  const size_t sh_blocks = size_t(out_rows) * s_chunks;
+  const auto *sh_d =
+      sh != nullptr ? reinterpret_cast<const sycl::half *>(sh + sh_blocks * 32) : nullptr;
+  q.parallel_for(
+      sycl::nd_range<1>(row_groups * ROWS_PER_WG * SG, ROWS_PER_WG * SG),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int h = int(it.get_group(0)) * ROWS_PER_WG + int(sg.get_group_linear_id());
+        if (h >= out_rows) {
+          return;
+        }
+        const int lane = int(sg.get_local_linear_id());
+        float w[32];
+        float acc = 0.f;
+        for (int k = 0; k < top_k; ++k) {
+          const uint8_t *r = down + size_t(ids[k]) * expert_stride + size_t(h) * rb;
+          const float *xk = hidden + size_t(k) * cols;
+          float dot = 0.f;
+          for (int c = lane; c < chunks; c += SG) {
+            decode32<TY>(r, c, w);
+            for (int j = 0; j < 32; ++j) {
+              dot += w[j] * xk[32 * c + j];
+            }
+          }
+          dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+          acc += wts[k] * dot;
+        }
+        O routed = static_cast<O>(acc);
+        if (sh != nullptr) {
+          const float *xs = hidden + size_t(top_k) * cols;
+          float dot = 0.f;
+          for (int c = lane; c < s_chunks; c += SG) {
+            decode32_q8_0(sh, sh_d, size_t(h) * s_chunks + c, w);
+            for (int j = 0; j < 32; ++j) {
+              dot += w[j] * xs[32 * c + j];
+            }
+          }
+          dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+          const O sv = static_cast<O>(dot);
+          const O l = static_cast<O>(logit[0]);
+          const O g = static_cast<O>(1.f / (1.f + sycl::exp(-static_cast<float>(l))));
+          const O m = static_cast<O>(static_cast<float>(sv) * static_cast<float>(g));
+          routed = static_cast<O>(static_cast<float>(routed) + static_cast<float>(m));
+        }
+        if (lane == 0) {
+          out[h] = routed;
+        }
+      });
+}
+
 // Calls `f.template operator()<TY>()` for the runtime type tag; false if unknown.
 template <typename F> bool dispatch_ty(int ty, F &&f) {
   switch (ty) {
@@ -412,6 +572,81 @@ extern "C" int crane_iq_dequant_sycl(void *queue, int ty, int dtype, const void 
       ok = dispatch_ty(ty, [&]<int TY>() {
         dequant_launch<TY, sycl::half>(sq, p, expert_stride, id,
                                        static_cast<sycl::half *>(output), n_mats, n_rows, cols);
+      });
+    }
+    return ok ? 0 : 2;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());
+    return 1;
+  } catch (...) {
+    return 1;
+  }
+}
+
+// One token's routed experts plus a shared expert (see `moe_up_launch`):
+// `gate` / `up` are packed `[experts, rows, cols]` tensors of type `ty`,
+// `shared` the `[2 * s_rows, cols]` Q8_0 gate-up matrix or null. `x` is f32
+// (`x_dtype` 0) or f16 (1); `hidden` f32 `[top_k * rows + s_rows]`. With a
+// shared expert `s_rows` must equal `rows` (the down kernel reads `hidden`
+// in `rows`-wide slices). Returns 0, 1 on a SYCL error, 2 if not covered.
+extern "C" int crane_moe_up_sycl(void *queue, int ty, int x_dtype, const void *gate,
+                                 const void *up, size_t expert_stride, const uint32_t *ids,
+                                 int top_k, int rows, int cols, const void *shared, int s_rows,
+                                 const void *x, float *hidden) {
+  if (cols <= 0 || cols % 32 != 0 || (shared != nullptr && s_rows != rows)) {
+    return 2;
+  }
+  try {
+    auto &sq = *static_cast<sycl::queue *>(queue);
+    const auto *g = static_cast<const uint8_t *>(gate);
+    const auto *u = static_cast<const uint8_t *>(up);
+    const auto *sh = static_cast<const uint8_t *>(shared);
+    bool ok = false;
+    if (x_dtype == OUT_F32) {
+      ok = dispatch_ty(ty, [&]<int TY>() {
+        moe_up_launch<TY>(sq, g, u, expert_stride, ids, top_k, rows, cols, sh, s_rows,
+                          static_cast<const float *>(x), hidden);
+      });
+    } else if (x_dtype == OUT_F16) {
+      ok = dispatch_ty(ty, [&]<int TY>() {
+        moe_up_launch<TY>(sq, g, u, expert_stride, ids, top_k, rows, cols, sh, s_rows,
+                          static_cast<const sycl::half *>(x), hidden);
+      });
+    }
+    return ok ? 0 : 2;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());
+    return 1;
+  } catch (...) {
+    return 1;
+  }
+}
+
+// One token's routed down projections, combine and shared expert (see
+// `moe_down_launch`): `down` is a packed `[experts, out_rows, cols]` tensor
+// of type `ty`, `shared` the `[out_rows, cols]` Q8_0 down matrix or null,
+// `logit` its gate logit. `out` is f32 (`dtype` 0) or f16 (1).
+extern "C" int crane_moe_down_sycl(void *queue, int ty, int dtype, const void *down,
+                                   size_t expert_stride, const uint32_t *ids, const float *wts,
+                                   int top_k, int out_rows, int cols, const void *shared,
+                                   const float *logit, const float *hidden, void *out) {
+  if (cols <= 0 || cols % 32 != 0) {
+    return 2;
+  }
+  try {
+    auto &sq = *static_cast<sycl::queue *>(queue);
+    const auto *d = static_cast<const uint8_t *>(down);
+    const auto *sh = static_cast<const uint8_t *>(shared);
+    bool ok = false;
+    if (dtype == OUT_F32) {
+      ok = dispatch_ty(ty, [&]<int TY>() {
+        moe_down_launch<TY>(sq, d, expert_stride, ids, wts, top_k, out_rows, cols, sh, cols,
+                            logit, hidden, static_cast<float *>(out));
+      });
+    } else if (dtype == OUT_F16) {
+      ok = dispatch_ty(ty, [&]<int TY>() {
+        moe_down_launch<TY>(sq, d, expert_stride, ids, wts, top_k, out_rows, cols, sh, cols,
+                            logit, hidden, static_cast<sycl::half *>(out));
       });
     }
     return ok ? 0 : 2;

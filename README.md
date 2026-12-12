@@ -644,6 +644,12 @@ peak VRAM and prefill throughput:
   all CPU/GPU overlap, so read it as a breakdown of where the GPU time goes, not
   as throughput. Without it a stage that happens to block (a host round-trip, a
   kernel that waits) charges the whole drained queue to itself.
+- `CRANE_PROF_DEVICE=1` (SYCL; also set `CANDLE_SYCL_PROFILE=1`) — with
+  `CRANE_PROF`, per-stage *GPU* time from device timestamps, with no syncs:
+  the pass runs as it normally would, so this is the accurate breakdown.
+- `CRANE_QWEN4_SYCL_GRAPH=1` — replay Qwen4's single-token runs of GDN layers
+  as recorded SYCL graphs (as `CRANE_QWEN4_CUDA_GRAPH=1` does on CUDA). Cuts
+  host submission time, but costs a little throughput while decode is GPU-bound.
 - `CRANE_TOPK_HOST=1` — force the host sort for top-k sampling on ROCm
   instead of the GPU kernel (A/B the kernel against the path it replaces).
 - `cargo run -p crane-core --release --features cuda --bin gdn_bench`
@@ -1042,6 +1048,10 @@ above for context):
 | `CRANE_PROF` | unset | Profile the forward pass: submission time vs. wall time after a device sync, with a per-stage breakdown. Separates dispatch-bound from GPU-bound. Prints to stderr |
 | `CRANE_PROF_EVERY` | `64` | Passes per `CRANE_PROF` summary line |
 | `CRANE_PROF_SYNC` | unset | With `CRANE_PROF`, sync around every stage so stage times are GPU time, not submission time (kills overlap — use to attribute, not to measure) |
+| `CRANE_PROF_DEVICE` | unset | SYCL, with `CRANE_PROF` and `CANDLE_SYCL_PROFILE=1`: stage times from device timestamps, without syncs (accurate GPU-time breakdown) |
+| `CRANE_QWEN4_SYCL_GRAPH` | unset | `1` replays Qwen4's single-token GDN layer runs as SYCL graphs |
+| `CRANE_MOE_DECODE_FUSED` | enabled | SYCL: one decode token's `MoE` layer (router + routing, routed and shared experts, combine) in three kernels; `0` restores the op chain |
+| `CRANE_GDN_DECODE_ROWS` | unset | SYCL: `1` runs one decode token's GDN step (K = V = 128) on the older row-major kernel instead of the column-major one, for A/B |
 
 ## ⚡️ Speed
 

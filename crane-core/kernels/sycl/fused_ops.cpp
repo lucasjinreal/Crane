@@ -14,6 +14,7 @@
 // `sycl_impl.rs`, since those ops aren't part of the shared fused-op registry
 // `sycl_impl.rs` wraps).
 #include <sycl/sycl.hpp>
+#include <cstdlib>
 
 #include <cstdio>
 
@@ -174,88 +175,304 @@ extern "C" int crane_fused_silu_mul_sycl(void *queue, int dtype,
   }
 }
 
-// Fused top-K MoE routing, the SYCL port of `kernels/cuda/topk_moe.cu`:
-// softmax over a token's expert logits, `top_k` rounds of sub-group argmax
-// (ties to the smaller expert id), optional renormalization. One 16-lane
-// sub-group per token; up to 32 * 16 = 512 experts (see `topk_moe.rs`'s
-// `MAX_FUSED_EXPERTS`). `logits` [n_tokens, n_experts] F32 in, `out_ids`
-// [n_tokens, top_k] U32 and `out_weights` [n_tokens, top_k] F32 out.
-extern "C" int crane_topk_moe_sycl(void *queue, const float *logits, uint32_t *out_ids,
-                                   float *out_weights, int n_tokens, int n_experts, int top_k,
-                                   int norm_topk) {
-  constexpr int SGW = 16;
-  constexpr int MAX_EPT = 32;
-  try {
-    auto &q = *static_cast<sycl::queue *>(queue);
-    q.parallel_for(
-        sycl::nd_range<1>(size_t(n_tokens) * SGW, SGW),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGW)]] {
+namespace {
+constexpr int TOPK_SG = 16;
+constexpr int TOPK_MAX_EPT = 32;
+
+// One token's routing by one 16-lane sub-group: softmax over `row`'s
+// `n_experts` logits, `top_k` rounds of sub-group argmax (ties to the smaller
+// expert id), optional renormalization; lane 0 writes `ids` / `ws`.
+inline void route_token(sycl::sub_group sg, const float *row, int n_experts, int top_k,
+                        int norm_topk, uint32_t *ids, float *ws) {
+  const int lane = int(sg.get_local_linear_id());
+  const int ept = (n_experts + TOPK_SG - 1) / TOPK_SG;
+  float wt[TOPK_MAX_EPT];
+  for (int i = 0; i < TOPK_MAX_EPT; ++i) {
+    const int e = lane + i * TOPK_SG;
+    wt[i] = (i < ept && e < n_experts) ? row[e] : -INFINITY;
+  }
+  float mx = -INFINITY;
+  for (int i = 0; i < ept; ++i) {
+    mx = sycl::fmax(mx, wt[i]);
+  }
+  mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+  float sum = 0.f;
+  for (int i = 0; i < ept; ++i) {
+    const int e = lane + i * TOPK_SG;
+    wt[i] = e < n_experts ? sycl::exp(wt[i] - mx) : 0.f;
+    sum += wt[i];
+  }
+  sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+  for (int i = 0; i < ept; ++i) {
+    wt[i] /= sum;
+    // NaN never wins a comparison, so it would be re-selected forever.
+    if (sycl::isnan(wt[i])) {
+      wt[i] = -FLT_MAX;
+    }
+  }
+  float picked = 0.f;
+  for (int k = 0; k < top_k; ++k) {
+    float best = -INFINITY;
+    int best_e = n_experts;
+    for (int i = 0; i < ept; ++i) {
+      const int e = lane + i * TOPK_SG;
+      if (e < n_experts && (wt[i] > best || (wt[i] == best && e < best_e))) {
+        best = wt[i];
+        best_e = e;
+      }
+    }
+    for (int mask = TOPK_SG / 2; mask > 0; mask /= 2) {
+      const float ov = sycl::permute_group_by_xor(sg, best, mask);
+      const int oe = sycl::permute_group_by_xor(sg, best_e, mask);
+      if (ov > best || (ov == best && oe < best_e)) {
+        best = ov;
+        best_e = oe;
+      }
+    }
+    if (lane == 0) {
+      ids[k] = uint32_t(best_e);
+      ws[k] = best;
+    }
+    picked += best;
+    if (best_e % TOPK_SG == lane) {
+      wt[best_e / TOPK_SG] = -INFINITY;
+    }
+  }
+  if (norm_topk && lane == 0) {
+    const float inv = 1.f / (picked > 0.f ? picked : 1.f);
+    for (int k = 0; k < top_k; ++k) {
+      ws[k] *= inv;
+    }
+  }
+}
+
+// `route_token` for at most `16 * EPT` experts, with each lane's experts in
+// registers indexed only at compile time: `route_token` indexes its array by
+// expert at run time, which puts it in memory, and that cost the decode
+// router ~20 us of its ~28 on an Arc Pro B70. Each lane keeps its best
+// remaining expert; a round takes the sub-group's best (the lower id on a
+// tie) and only the winning lane rescans its own. Same softmax and order as
+// `route_token`.
+template <int EPT>
+inline void route_token_regs(sycl::sub_group sg, const float *row, int n_experts, int top_k,
+                             int norm_topk, uint32_t *ids, float *ws) {
+  const int lane = int(sg.get_local_linear_id());
+  float wt[EPT];
+  float mx = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) {
+    const int e = lane + i * TOPK_SG;
+    wt[i] = e < n_experts ? row[e] : -INFINITY;
+    mx = sycl::fmax(mx, wt[i]);
+  }
+  mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+  float sum = 0.f;
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) {
+    const int e = lane + i * TOPK_SG;
+    wt[i] = e < n_experts ? sycl::exp(wt[i] - mx) : 0.f;
+    sum += wt[i];
+  }
+  sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+  // This lane's best: experts past `n_experts` never compete.
+  auto best_of = [&](float &bv, int &be) {
+    bv = -INFINITY;
+    be = n_experts;
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+      const int e = lane + i * TOPK_SG;
+      if (e < n_experts && (wt[i] > bv || be == n_experts)) {
+        bv = wt[i];
+        be = e;
+      }
+    }
+  };
+#pragma unroll
+  for (int i = 0; i < EPT; ++i) {
+    wt[i] /= sum;
+    // NaN never wins a comparison, so it would be re-selected forever.
+    if (sycl::isnan(wt[i])) {
+      wt[i] = -FLT_MAX;
+    }
+  }
+  float bv;
+  int be;
+  best_of(bv, be);
+  float picked = 0.f;
+  for (int k = 0; k < top_k; ++k) {
+    const float win = sycl::reduce_over_group(sg, bv, sycl::maximum<float>());
+    const int win_e =
+        sycl::reduce_over_group(sg, bv == win ? be : n_experts, sycl::minimum<int>());
+    if (lane == 0) {
+      ids[k] = uint32_t(win_e);
+      ws[k] = win;
+    }
+    picked += win;
+    if (be == win_e) {
+#pragma unroll
+      for (int i = 0; i < EPT; ++i) {
+        if (lane + i * TOPK_SG == win_e) {
+          wt[i] = -INFINITY;
+        }
+      }
+      best_of(bv, be);
+    }
+  }
+  if (norm_topk && lane == 0) {
+    const float inv = 1.f / (picked > 0.f ? picked : 1.f);
+    for (int k = 0; k < top_k; ++k) {
+      ws[k] *= inv;
+    }
+  }
+}
+
+// The decode router (`crane_moe_route_sycl`): work-groups of `RT_ROWS` rows,
+// each split over `RT_SPLIT` sub-groups.
+constexpr int RT_ROWS = 4;
+constexpr int RT_SPLIT = 8;
+constexpr int RT_WG = RT_ROWS * RT_SPLIT * TOPK_SG;
+
+// A router weight as float: F32, or BF16 stored as its upper 16 bits.
+inline float router_w(float w) { return w; }
+inline float router_w(uint16_t w) { return sycl::bit_cast<float>(uint32_t(w) << 16); }
+
+template <typename X, typename W>
+void moe_route_launch(sycl::queue &q, const X *x, const W *w, int n_rows, int hidden,
+                      float *logits, uint32_t *done, int n_experts, int top_k, int norm_topk,
+                      uint32_t *ids, float *ws) {
+  // Values per lane per step: one 16-byte load of weights.
+  constexpr int V = 16 / int(sizeof(W));
+  const size_t groups = size_t((n_rows + RT_ROWS - 1) / RT_ROWS);
+  const int part_cols = hidden / RT_SPLIT;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> part(sycl::range<1>(RT_ROWS * RT_SPLIT), h);
+    sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
+    h.parallel_for(
+        sycl::nd_range<1>(groups * RT_WG, RT_WG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(TOPK_SG)]] {
           const auto sg = it.get_sub_group();
-          const int token = int(it.get_group_linear_id());
+          const int s = int(sg.get_group_linear_id());
           const int lane = int(sg.get_local_linear_id());
-          const int ept = (n_experts + SGW - 1) / SGW;
-          const float *row = logits + size_t(token) * n_experts;
-          float wt[MAX_EPT];
-          for (int i = 0; i < MAX_EPT; ++i) {
-            const int e = lane + i * SGW;
-            wt[i] = (i < ept && e < n_experts) ? row[e] : -INFINITY;
-          }
-          float mx = -INFINITY;
-          for (int i = 0; i < ept; ++i) {
-            mx = sycl::fmax(mx, wt[i]);
-          }
-          mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-          float sum = 0.f;
-          for (int i = 0; i < ept; ++i) {
-            const int e = lane + i * SGW;
-            wt[i] = e < n_experts ? sycl::exp(wt[i] - mx) : 0.f;
-            sum += wt[i];
-          }
-          sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-          for (int i = 0; i < ept; ++i) {
-            wt[i] /= sum;
-            // NaN never wins a comparison, so it would be re-selected forever.
-            if (sycl::isnan(wt[i])) {
-              wt[i] = -FLT_MAX;
-            }
-          }
-          uint32_t *ids = out_ids + size_t(token) * top_k;
-          float *ws = out_weights + size_t(token) * top_k;
-          float picked = 0.f;
-          for (int k = 0; k < top_k; ++k) {
-            float best = -INFINITY;
-            int best_e = n_experts;
-            for (int i = 0; i < ept; ++i) {
-              const int e = lane + i * SGW;
-              if (e < n_experts && (wt[i] > best || (wt[i] == best && e < best_e))) {
-                best = wt[i];
-                best_e = e;
+          const int r = s / RT_SPLIT, k = s % RT_SPLIT;
+          const int row = int(it.get_group_linear_id()) * RT_ROWS + r;
+          float acc = 0.f;
+          if (row < n_rows) {
+            const W *wr = w + size_t(row) * hidden + size_t(k) * part_cols;
+            const X *xs = x + size_t(k) * part_cols;
+            for (int c = lane * V; c < part_cols; c += TOPK_SG * V) {
+              const auto wv = *reinterpret_cast<const sycl::vec<W, V> *>(wr + c);
+              const auto xv = *reinterpret_cast<const sycl::vec<X, V> *>(xs + c);
+#pragma unroll
+              for (int e = 0; e < V; ++e) {
+                acc += router_w(wv[e]) * static_cast<float>(xv[e]);
               }
             }
-            for (int mask = SGW / 2; mask > 0; mask /= 2) {
-              const float ov = sycl::permute_group_by_xor(sg, best, mask);
-              const int oe = sycl::permute_group_by_xor(sg, best_e, mask);
-              if (ov > best || (ov == best && oe < best_e)) {
-                best = ov;
-                best_e = oe;
+          }
+          acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+          if (lane == 0) {
+            part[s] = acc;
+          }
+          sycl::group_barrier(it.get_group());
+          if (k == 0 && lane == 0 && row < n_rows) {
+            float sum = 0.f;
+            for (int j = 0; j < RT_SPLIT; ++j) {
+              sum += part[r * RT_SPLIT + j];
+            }
+            logits[row] = sum;
+          }
+          // The last work-group to finish routes the token: once the
+          // barrier has ordered this group's logits, one work-item publishes
+          // them at device scope and counts the group in. (A device-scope
+          // fence in every work-item cost the launch ~20 us on an Arc Pro
+          // B70.)
+          sycl::group_barrier(it.get_group());
+          if (it.get_local_linear_id() == 0) {
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>
+                counter(*done);
+            last[0] = counter.fetch_add(1u) == uint32_t(groups - 1);
+          }
+          sycl::group_barrier(it.get_group());
+          if (last[0]) {
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+            if (s == 0) {
+              if (n_experts <= 16 * TOPK_SG) {
+                route_token_regs<16>(sg, logits, n_experts, top_k, norm_topk, ids, ws);
+              } else {
+                route_token_regs<TOPK_MAX_EPT>(sg, logits, n_experts, top_k, norm_topk, ids, ws);
               }
             }
-            if (lane == 0) {
-              ids[k] = uint32_t(best_e);
-              ws[k] = best;
-            }
-            picked += best;
-            if (best_e % SGW == lane) {
-              wt[best_e / SGW] = -INFINITY;
-            }
-          }
-          if (norm_topk && lane == 0) {
-            const float inv = 1.f / (picked > 0.f ? picked : 1.f);
-            for (int k = 0; k < top_k; ++k) {
-              ws[k] *= inv;
+            if (it.get_local_linear_id() == 0) {
+              // Ready for the next launch (and for a recorded graph's replay).
+              *done = 0;
             }
           }
         });
+  });
+}
+} // namespace
+
+// Fused top-K MoE routing, the SYCL port of `kernels/cuda/topk_moe.cu`
+// (`route_token` per token). One 16-lane sub-group per token; up to
+// 32 * 16 = 512 experts (see `topk_moe.rs`'s `MAX_FUSED_EXPERTS`). `logits`
+// [n_tokens, n_experts] F32 in, `out_ids` [n_tokens, top_k] U32 and
+// `out_weights` [n_tokens, top_k] F32 out.
+extern "C" int crane_topk_moe_sycl(void *queue, const float *logits, uint32_t *out_ids,
+                                   float *out_weights, int n_tokens, int n_experts, int top_k,
+                                   int norm_topk) {
+  try {
+    auto &q = *static_cast<sycl::queue *>(queue);
+    q.parallel_for(
+        sycl::nd_range<1>(size_t(n_tokens) * TOPK_SG, TOPK_SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(TOPK_SG)]] {
+          const size_t token = it.get_group_linear_id();
+          route_token(it.get_sub_group(), logits + token * n_experts, n_experts, top_k,
+                      norm_topk, out_ids + token * top_k, out_weights + token * top_k);
+        });
+    return 0;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());
+    return 1;
+  } catch (...) {
+    return 1;
+  }
+}
+
+// One token's router and routing in one launch: `logits[i] = w[i] . x` for
+// the `n_rows` rows of `w` (`[n_rows, hidden]`; rows past `n_experts`,
+// such as a folded shared-expert gate, are computed but not routed), then
+// `crane_topk_moe_sycl`'s routing over the first `n_experts`, run by the
+// last work-group to finish (`route_token_regs`). `done` is a zeroed counter the kernel leaves
+// zeroed. `x` is f32 (`x_dtype` 0) or f16 (1), `w` F32 (`w_dtype` 0) or BF16
+// (1). Returns 2 for a shape it does not cover (`hidden` a multiple of 32
+// for F32, 64 for BF16; at most 512 experts) or for `x` not 32-byte or `w`
+// not 16-byte aligned (both are read in vectors).
+extern "C" int crane_moe_route_sycl(void *queue, int x_dtype, const void *x, int w_dtype,
+                                    const void *w, int n_rows, int hidden, float *logits,
+                                    uint32_t *done, int n_experts, int top_k, int norm_topk,
+                                    uint32_t *out_ids, float *out_weights) {
+  // Each split's columns are read in vectors of 4 F32 or 8 BF16 weights.
+  const int step = RT_SPLIT * (w_dtype == 1 ? 8 : 4);
+  if (hidden <= 0 || hidden % step != 0 || n_experts > n_rows || (w_dtype != 0 && w_dtype != 1) ||
+      (x_dtype != 0 && x_dtype != 1) || n_experts > TOPK_SG * TOPK_MAX_EPT || top_k <= 0 ||
+      top_k > n_experts || reinterpret_cast<uintptr_t>(x) % 32 != 0 ||
+      reinterpret_cast<uintptr_t>(w) % 16 != 0) {
+    return 2;
+  }
+  try {
+    auto &q = *static_cast<sycl::queue *>(queue);
+    auto go = [&](auto xt, auto wt) {
+      using X = decltype(xt);
+      using W = decltype(wt);
+      moe_route_launch(q, static_cast<const X *>(x), static_cast<const W *>(w), n_rows, hidden,
+                       logits, done, n_experts, top_k, norm_topk, out_ids, out_weights);
+    };
+    if (x_dtype == 0) {
+      w_dtype == 0 ? go(float{}, float{}) : go(float{}, uint16_t{});
+    } else {
+      w_dtype == 0 ? go(sycl::half{}, float{}) : go(sycl::half{}, uint16_t{});
+    }
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());

@@ -320,10 +320,11 @@ pub fn combine_norm(
     Ok((combined, normed))
 }
 
-/// One token's mixer projections on SYCL, each fused with the elementwise
-/// op that follows it (see `kernels/sycl/hyper_connection.cpp`). The weights
-/// must be `Q8_0`, as released GGUFs store them; `None` otherwise, and the
-/// caller takes the op chain. Outputs match it bit for bit.
+/// One token's mixer projections on SYCL, each fused with the ops around it
+/// (see `kernels/sycl/hyper_connection.cpp`). The weights must be `Q8_0`, as
+/// released GGUFs store them; `None` otherwise, and the caller takes the op
+/// chain. The projections read float activations, where the chain's `Q8_0`
+/// mat-vecs quantize them to int8, so they agree with it to rounding.
 #[cfg(feature = "sycl")]
 pub mod sycl_decode {
     use candle_core::quantized::{GgmlDType, QTensor};
@@ -336,59 +337,106 @@ pub mod sycl_decode {
         (w.dtype() == GgmlDType::Q8_0 && cols == k && w.device().is_sycl()).then_some(rows)
     }
 
-    /// `(silu(scale * down . normed), inject . normed)` for one row:
-    /// `normed` `[.., k]`, `down` `[low_rank, k]`, `inject` `[hc, k]`.
+    /// One row's mixer from its streams to the up projection's inputs:
+    /// `streams` `[.., groups * group]`, with `combine = (block, logits,
+    /// scale)` first combined in as [`super::gated_combine`]; then
+    /// [`super::grouped_rms_norm`] with `alpha` `[groups, group]`; then
+    /// `silu(scale * down . normed)` (`down` `[low_rank, k]`) and `inject .
+    /// normed` (`inject` `[hc, k]`). Returns `(combined streams (when
+    /// combining), normed, low, injection logits)`, or `None` where the kernel
+    /// does not apply.
     ///
     /// # Errors
     ///
-    /// Returns an error if a kernel fails.
-    pub fn down_low(
-        normed: &Tensor,
+    /// Returns an error if the kernel fails.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn norm_down(
+        streams: &Tensor,
+        combine: Option<(&Tensor, &Tensor, f64)>,
+        alpha: &Tensor,
+        eps: f32,
         down: &QTensor,
         inject: Option<&QTensor>,
         scale: f64,
-    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
-        let Some(dtype) = sycl_dtype(normed) else {
+    ) -> Result<Option<(Option<Tensor>, Tensor, Tensor, Option<Tensor>)>> {
+        let Some(dtype) = sycl_dtype(streams) else {
             return Ok(None);
         };
-        let k = *normed.dims().last().unwrap_or(&0);
+        let k = *streams.dims().last().unwrap_or(&0);
+        let (groups, group) = alpha.dims2()?;
         let (Some(n_down), n_inj) = (q8_rows(down, k), inject.map(|w| q8_rows(w, k))) else {
             return Ok(None);
         };
-        if normed.elem_count() != k || n_inj == Some(None) {
+        if streams.elem_count() != k || groups * group != k || n_inj == Some(None) {
+            return Ok(None);
+        }
+        if let Some((block, logits, _)) = combine
+            && (block.elem_count() != group || logits.elem_count() != groups)
+        {
             return Ok(None);
         }
         let n_inj = n_inj.flatten();
-        let lead = &normed.dims()[..normed.rank() - 1];
+        let lead = &streams.dims()[..streams.rank() - 1];
         let shape = |n: usize| Shape::from([lead, &[n]].concat());
-        let normed = normed.contiguous()?;
-        let low = sycl::alloc_like(&normed, shape(n_down))?;
-        let logits = n_inj
-            .map(|n| sycl::alloc_like(&normed, shape(n)))
+        let streams = streams.contiguous()?;
+        // Read in the activations' dtype, which the kernel rounds it to anyway.
+        let alpha = alpha.to_dtype(streams.dtype())?.contiguous()?;
+        let combine = combine
+            .map(|(block, logits, scale)| {
+                Ok::<_, candle_core::Error>((
+                    block.to_dtype(streams.dtype())?.contiguous()?,
+                    logits.to_dtype(streams.dtype())?.contiguous()?,
+                    scale,
+                ))
+            })
             .transpose()?;
-        let w_inj = inject.map(|w| w.device_ptr()).transpose()?;
+        let combined = combine
+            .as_ref()
+            .map(|_| sycl::alloc_like(&streams, streams.shape().clone()))
+            .transpose()?;
+        let normed = sycl::alloc_like(&streams, streams.shape().clone())?;
+        let low = sycl::alloc_like(&streams, shape(n_down))?;
+        let logits = n_inj
+            .map(|n| sycl::alloc_like(&streams, shape(n)))
+            .transpose()?;
+        let w_inj = inject.map(QTensor::device_ptr).transpose()?;
+        let out_ptr = |t: &Option<Tensor>| {
+            t.as_ref().map_or(Ok(std::ptr::null_mut()), |t| {
+                sycl::ptr(t).map(<*const _>::cast_mut)
+            })
+        };
+        let (block_ptr, blk_logits_ptr, blk_scale) = match &combine {
+            Some((b, l, s)) => (sycl::ptr(b)?, sycl::ptr(l)?, *s),
+            None => (std::ptr::null(), std::ptr::null(), 0.0),
+        };
         #[allow(clippy::cast_possible_truncation)]
         let status = unsafe {
-            sycl::crane_hc_down_low_sycl(
-                sycl::queue(&normed)?,
+            sycl::crane_hc_norm_down_sycl(
+                sycl::queue(&streams)?,
                 dtype,
-                sycl::ptr(&normed)?,
+                sycl::ptr(&streams)?,
+                block_ptr,
+                blk_logits_ptr,
+                blk_scale as f32,
+                out_ptr(&combined)?,
+                sycl::ptr(&alpha)?,
+                sycl::int(groups)?,
+                sycl::int(group)?,
+                eps,
+                sycl::ptr(&normed)?.cast_mut(),
                 down.device_ptr()?.cast(),
                 sycl::int(n_down)?,
                 w_inj.map_or(std::ptr::null(), <*const u8>::cast),
                 sycl::int(n_inj.unwrap_or(0))?,
-                sycl::int(k)?,
                 scale as f32,
                 sycl::ptr(&low)?.cast_mut(),
-                logits.as_ref().map_or(Ok(std::ptr::null_mut()), |l| {
-                    sycl::ptr(l).map(<*const _>::cast_mut)
-                })?,
+                out_ptr(&logits)?,
             )
         };
         match status {
-            0 => Ok(Some((low, logits))),
+            0 => Ok(Some((combined, normed, low, logits))),
             2 => Ok(None),
-            _ => candle_core::bail!("crane_hc_down_low_sycl failed (status {status})"),
+            _ => candle_core::bail!("crane_hc_norm_down_sycl failed (status {status})"),
         }
     }
 
@@ -791,15 +839,23 @@ mod sycl {
             scale: f32,
             streams_out: *mut c_void,
         ) -> i32;
-        pub fn crane_hc_down_low_sycl(
+        pub fn crane_hc_norm_down_sycl(
             q: *mut c_void,
             dtype: i32,
-            normed: *const c_void,
+            x: *const c_void,
+            block: *const c_void,
+            blk_logits: *const c_void,
+            blk_scale: f32,
+            streams_out: *mut c_void,
+            alpha: *const c_void,
+            groups: i32,
+            group: i32,
+            eps: f32,
+            normed_out: *mut c_void,
             w_down: *const c_void,
             n_down: i32,
             w_inj: *const c_void,
             n_inj: i32,
-            k: i32,
             scale: f32,
             low: *mut c_void,
             logits: *mut c_void,
@@ -921,6 +977,109 @@ mod tests {
             return Ok(());
         }
         device_matches_cpu(&Device::new_sycl(0)?)
+    }
+
+    /// The fused decode mixer kernels against the op chain they replace, on
+    /// the same device: the combine bit for bit, the norm and the projections
+    /// (float activations against dequantized `Q8_0` weights) to rounding.
+    /// Shapes: Qwen4's mixer (4 streams of 2048, rank 256) and a small one with
+    /// a ragged row count; with and without combining a block in first.
+    #[cfg(feature = "sycl")]
+    #[test]
+    fn sycl_fused_mixer_matches_op_chain() -> Result<()> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        let dev = Device::new_sycl(0)?;
+        let cpu = Device::Cpu;
+        for (groups, group, rank, n_inj) in [(4usize, 2048usize, 256usize, 4usize), (4, 256, 64, 3)]
+        {
+            let wide = groups * group;
+            let quant = |r: usize, c: usize| -> Result<QTensor> {
+                let w = Tensor::randn(0f32, 0.05, (r, c), &cpu)?;
+                QTensor::quantize_onto(&w, GgmlDType::Q8_0, &dev)
+            };
+            let (down, inject, up) = (quant(rank, wide)?, quant(n_inj, wide)?, quant(wide, rank)?);
+            let deq = |w: &QTensor| w.dequantize(&dev);
+            let (down_f, inject_f, up_f) = (deq(&down)?, deq(&inject)?, deq(&up)?);
+            let alpha = (Tensor::randn(0f32, 0.1, (groups, group), &dev)? + 1.0)?;
+            let streams0 = Tensor::randn(0f32, 1.0, (1, wide), &cpu)?;
+            let block0 = Tensor::randn(0f32, 1.0, (1, group), &cpu)?;
+            let blk_logits0 = Tensor::randn(0f32, 1.0, (1, groups), &cpu)?;
+            for (dtype, tol) in [(DType::F32, 1e-4f32), (DType::F16, 1e-2)] {
+                let on = |t: &Tensor| t.to_dtype(dtype)?.to_device(&dev);
+                let (streams, block, blk_logits) =
+                    (on(&streams0)?, on(&block0)?, on(&blk_logits0)?);
+                let f32s = |t: &Tensor| -> Result<Vec<f32>> {
+                    t.flatten_all()?.to_dtype(DType::F32)?.to_vec1()
+                };
+                let close = |got: &Tensor, want: &Tensor, what: &str| -> Result<()> {
+                    let (got, want) = (f32s(got)?, f32s(want)?);
+                    let scale = want.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+                    let diff = got
+                        .iter()
+                        .zip(&want)
+                        .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(
+                        diff / scale < tol,
+                        "{what} {dtype:?} {wide}x{rank}: rel diff {}",
+                        diff / scale
+                    );
+                    Ok(())
+                };
+                for combining in [false, true] {
+                    let combine = combining.then_some((&block, &blk_logits, 0.25));
+                    let (combined, normed, low, logits) = super::sycl_decode::norm_down(
+                        &streams,
+                        combine,
+                        &alpha,
+                        1e-6,
+                        &down,
+                        Some(&inject),
+                        0.25,
+                    )?
+                    .expect("fused mixer should apply");
+                    let want_streams = if combining {
+                        let want = super::gated_combine(&streams, &block, &blk_logits, 0.25)?;
+                        assert_eq!(
+                            f32s(&combined.expect("combined streams"))?,
+                            f32s(&want)?,
+                            "combine {dtype:?}"
+                        );
+                        want
+                    } else {
+                        assert!(combined.is_none());
+                        streams.clone()
+                    };
+                    let want_normed = super::grouped_rms_norm(&want_streams, &alpha, 1e-6)?;
+                    close(&normed, &want_normed, "norm")?;
+                    let nf = want_normed.to_dtype(DType::F32)?;
+                    let want_low = super::scaled_silu(&nf.matmul(&down_f.t()?)?, 0.25)?;
+                    close(&low, &want_low, "low")?;
+                    close(
+                        &logits.expect("injection logits"),
+                        &nf.matmul(&inject_f.t()?)?,
+                        "logits",
+                    )?;
+                    // The final mixer has no injection.
+                    let (_, normed2, low2, none) = super::sycl_decode::norm_down(
+                        &streams, combine, &alpha, 1e-6, &down, None, 0.25,
+                    )?
+                    .expect("fused mixer should apply without injection");
+                    assert!(none.is_none());
+                    close(&normed2, &want_normed, "norm (no injection)")?;
+                    close(&low2, &want_low, "low (no injection)")?;
+                    let mixed = super::sycl_decode::up_mix(&low, &up, &normed, groups)?
+                        .expect("fused up projection should apply");
+                    let gate = low.to_dtype(DType::F32)?.matmul(&up_f.t()?)?;
+                    let want =
+                        super::gated_stream_mean(&gate, &normed.to_dtype(DType::F32)?, groups)?;
+                    close(&mixed, &want, "mix")?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The CUDA kernels against the portable op chains (run on the CPU).

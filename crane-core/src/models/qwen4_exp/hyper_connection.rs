@@ -22,6 +22,10 @@ use crate::quantized::gguf_file::Gguf;
 pub struct GroupedRmsNorm {
     /// `[groups, group]`, the `+1` already folded in.
     alpha: Tensor,
+    /// `alpha` in F32, as the SYCL combine-and-norm kernel reads it (it rounds
+    /// it through the activations' dtype itself): kept so it needs no cast
+    /// per call. The fused mixer reads `alpha` as it is.
+    alpha_f32: Tensor,
     eps: f32,
 }
 
@@ -43,8 +47,10 @@ impl GroupedRmsNorm {
     /// Returns an error if `alpha` does not hold `groups * group` values.
     #[allow(clippy::cast_possible_truncation)]
     pub fn from_folded(alpha: &Tensor, groups: usize, group: usize, eps: f64) -> Result<Self> {
+        let alpha = alpha.reshape((groups, group))?;
         Ok(Self {
-            alpha: alpha.reshape((groups, group))?,
+            alpha_f32: alpha.to_dtype(candle_core::DType::F32)?,
+            alpha,
             eps: eps as f32,
         })
     }
@@ -148,6 +154,10 @@ impl GatedResidual {
     ///
     /// Returns an error if a projection or tensor op fails.
     pub fn mix(&self, streams: &Tensor) -> Result<(Tensor, Option<Injection>)> {
+        #[cfg(feature = "sycl")]
+        if let Some((_, x, inject)) = self.mix_sycl(streams, None)? {
+            return Ok((x, inject));
+        }
         self.mix_normed(&self.norm.forward(streams)?)
     }
 
@@ -164,12 +174,19 @@ impl GatedResidual {
         block_out: &Tensor,
         injection: &Injection,
     ) -> Result<(Tensor, Tensor, Option<Injection>)> {
+        #[cfg(feature = "sycl")]
+        if let Some((Some(streams), x, inject)) = self.mix_sycl(
+            streams,
+            Some((block_out, &injection.logits, injection.scale)),
+        )? {
+            return Ok((streams, x, inject));
+        }
         let (streams, normed) = hc_ops::combine_norm(
             streams,
             block_out,
             &injection.logits,
             injection.scale,
-            &self.norm.alpha,
+            &self.norm.alpha_f32,
             self.norm.eps,
         )?;
         let (x, inject) = self.mix_normed(&normed)?;
@@ -179,10 +196,6 @@ impl GatedResidual {
     /// [`Self::mix`] from the normed streams.
     fn mix_normed(&self, normed: &Tensor) -> Result<(Tensor, Option<Injection>)> {
         let inv_hc = 1.0 / self.hc_count as f64;
-        #[cfg(feature = "sycl")]
-        if let Some(mixed) = self.mix_normed_sycl(normed, inv_hc)? {
-            return Ok(mixed);
-        }
         let low = hc_ops::scaled_silu(&self.down.forward(normed)?, inv_hc)?;
         let gate = self.up.forward(&low)?;
         let mixed = hc_ops::gated_stream_mean(&gate, &normed, self.hc_count)?;
@@ -199,15 +212,19 @@ impl GatedResidual {
         Ok((mixed, inject))
     }
 
-    /// One token's [`Self::mix_normed`] on SYCL as two kernels, the
-    /// projections fused with the ops around them; `None` where they do not
-    /// apply (several rows, or weights other than `Q8_0`).
+    /// One token's [`Self::mix`] on SYCL as two kernels: the optional
+    /// combine (`(block_out, logits, scale)`, as [`combine`]), the norm and
+    /// the down and inject projections in one, the up projection and stream
+    /// mean in the other. Returns `(combined streams (when combining), block
+    /// input, injection)`, or `None` where the kernels do not apply (several
+    /// rows, or weights other than `Q8_0`).
     #[cfg(feature = "sycl")]
-    fn mix_normed_sycl(
+    #[allow(clippy::type_complexity)]
+    fn mix_sycl(
         &self,
-        normed: &Tensor,
-        inv_hc: f64,
-    ) -> Result<Option<(Tensor, Option<Injection>)>> {
+        streams: &Tensor,
+        combine: Option<(&Tensor, &Tensor, f64)>,
+    ) -> Result<Option<(Option<Tensor>, Tensor, Option<Injection>)>> {
         use crate::ops::hyper_connection::sycl_decode;
         let q8 = |l: &LinearLayer| match l {
             LinearLayer::Quantized(crate::ops::linear::QuantizedLinear {
@@ -226,18 +243,27 @@ impl GatedResidual {
             },
             None => None,
         };
-        let Some((low, logits)) = sycl_decode::down_low(normed, &down, inject.as_deref(), inv_hc)?
+        let inv_hc = 1.0 / self.hc_count as f64;
+        let Some((combined, normed, low, logits)) = sycl_decode::norm_down(
+            streams,
+            combine,
+            &self.norm.alpha,
+            self.norm.eps,
+            &down,
+            inject.as_deref(),
+            inv_hc,
+        )?
         else {
             return Ok(None);
         };
-        let Some(mixed) = sycl_decode::up_mix(&low, &up, normed, self.hc_count)? else {
+        let Some(mixed) = sycl_decode::up_mix(&low, &up, &normed, self.hc_count)? else {
             return Ok(None);
         };
         let inject = logits.map(|logits| Injection {
             logits,
             scale: inv_hc,
         });
-        Ok(Some((mixed, inject)))
+        Ok(Some((combined, mixed, inject)))
     }
 }
 
@@ -268,6 +294,93 @@ impl Injection {
 /// Returns an error if the shapes disagree.
 pub fn combine(streams: &Tensor, block_out: &Tensor, injection: &Injection) -> Result<Tensor> {
     hc_ops::gated_combine(streams, block_out, &injection.logits, injection.scale)
+}
+
+/// The residual streams between blocks, with the last block's output not yet
+/// [`combine`]d in: the next mixer does that in its own first kernel
+/// ([`GatedResidual::combine_mix`]), saving a launch per layer.
+pub struct Residual {
+    streams: Tensor,
+    pending: Option<(Tensor, Injection)>,
+}
+
+impl Residual {
+    /// Streams with nothing pending.
+    #[must_use]
+    pub fn new(streams: Tensor) -> Self {
+        Self {
+            streams,
+            pending: None,
+        }
+    }
+
+    /// `streams` with `block_out` still to be combined in by `injection`.
+    #[must_use]
+    pub fn pending(streams: Tensor, block_out: Tensor, injection: Injection) -> Self {
+        Self {
+            streams,
+            pending: Some((block_out, injection)),
+        }
+    }
+
+    /// The streams with any pending block output combined in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the combine fails.
+    pub fn resolve(self) -> Result<Tensor> {
+        match self.pending {
+            Some((out, injection)) => combine(&self.streams, &out, &injection),
+            None => Ok(self.streams),
+        }
+    }
+
+    /// The device the streams live on.
+    #[must_use]
+    pub fn device(&self) -> &candle_core::Device {
+        self.streams.device()
+    }
+
+    /// Positions `start..start + len` of the sequence (dimension 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range is out of bounds.
+    pub fn narrow(&self, start: usize, len: usize) -> Result<Self> {
+        let pending = self
+            .pending
+            .as_ref()
+            .map(|(out, inj)| {
+                Ok::<_, candle_core::Error>((
+                    out.narrow(1, start, len)?,
+                    Injection {
+                        logits: inj.logits.narrow(1, start, len)?,
+                        scale: inj.scale,
+                    },
+                ))
+            })
+            .transpose()?;
+        Ok(Self {
+            streams: self.streams.narrow(1, start, len)?,
+            pending,
+        })
+    }
+}
+
+impl GatedResidual {
+    /// [`Self::mix`] of `residual`, combining a pending block output in
+    /// first: `(streams, block input, injection)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a projection or tensor op fails.
+    pub fn mix_residual(&self, residual: Residual) -> Result<(Tensor, Tensor, Option<Injection>)> {
+        if let Some((out, injection)) = residual.pending {
+            return self.combine_mix(&residual.streams, &out, &injection);
+        }
+        let (x, inject) = self.mix(&residual.streams)?;
+        Ok((residual.streams, x, inject))
+    }
 }
 
 /// The initial residual: `hc_count` copies of the token embedding.

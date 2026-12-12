@@ -30,6 +30,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cstdio>
+#include <cstdlib>
 
 #define GDN_MAX_K 256
 
@@ -395,6 +396,164 @@ void gdn_decode_launch(sycl::queue &q, const T *qkv, const T *conv_in, const flo
         });
   });
 }
+
+// `gdn_decode_launch` for compile-time `K` (key) and `V` (value) head sizes,
+// laid out for the `[K, V]` state: lanes run along the columns, so a
+// sub-group reads 16 consecutive columns of a row (one coalesced load), and a
+// head's rows are split over `G` row groups. One work-group of
+// `(V / 16) * G` sub-groups (1024 work-items) per value head:
+//  1. one work-item per conv channel (`2K + V` of them) runs the conv and
+//     SiLU into local memory and writes the next conv state;
+//  2. sub-groups 0 and 1 take the L2 norms of k and q, sub-group 2 their dot;
+//  3. each lane reads its `K / G` state rows of one column once and forms both
+//     dot products from the old state, `a = S^T k` and `b = S^T q`; one
+//     local-memory reduction over the row groups gives `delta = (v - decay a)
+//     beta` and the output `o = decay b + delta (k . q)` (the delta rule's
+//     `S'^T q`, without a second pass); the lane then writes `decay S + k
+//     delta`;
+//  4. the gated RMS norm over the head's `V` outputs, by sub-group sums.
+// Rounding as `gdn_decode_launch` (conv and SiLU through `T`, the norm on the
+// `T`-rounded output); the sums are ordered differently.
+template <int K, int V, typename T>
+void gdn_decode_cols_launch(sycl::queue &q, const T *qkv, const T *conv_in, const float *conv_w,
+                            T *conv_out, const T *ap, const T *bp, const T *zp,
+                            const float *neg_a, const float *dt_bias, const float *norm_w,
+                            float eps, bool sigmoid_gate, const float *st_in, float *st_out,
+                            T *yp, int Hk, int Hv, int key_dim, bool chunked) {
+  constexpr int TAPS = 4;
+  constexpr int WG = 1024;
+  constexpr int NCG = V / SG;          // column groups (sub-groups per row group)
+  constexpr int G = WG / (NCG * SG);   // row groups
+  constexpr int RPL = K / G;           // state rows per lane
+  static_assert(NCG * SG == V && G * NCG * SG == WG && RPL * G == K, "shape");
+  static_assert(2 * K + V <= WG, "conv channels per work-group");
+  const int per_group = Hv / Hk;
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<float, 1> s_q(sycl::range<1>(K), cgh);
+    sycl::local_accessor<float, 1> s_k(sycl::range<1>(K), cgh);
+    sycl::local_accessor<float, 1> s_v(sycl::range<1>(V), cgh);
+    sycl::local_accessor<float, 1> s_a(sycl::range<1>(G * V), cgh);
+    sycl::local_accessor<float, 1> s_b(sycl::range<1>(G * V), cgh);
+    sycl::local_accessor<float, 1> s_sc(sycl::range<1>(4 + NCG), cgh);
+    cgh.parallel_for(
+        sycl::nd_range<1>(size_t(Hv) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+          const auto sg = it.get_sub_group();
+          const int lane = int(sg.get_local_linear_id());
+          const int sgi = int(sg.get_group_linear_id());
+          const int lid = int(it.get_local_linear_id());
+          const int h = int(it.get_group(0));
+          const int kh = chunked ? h % Hk : h / per_group;
+          const bool owns_qk = chunked ? h < Hk : h % per_group == 0;
+
+          // 1. Conv + SiLU, one channel per work-item: q, k of key head `kh`,
+          //    then v of value head `h`.
+          if (lid < 2 * K + V) {
+            int ch;
+            bool store;
+            if (lid < K) {
+              ch = kh * K + lid;
+              store = owns_qk;
+            } else if (lid < 2 * K) {
+              ch = key_dim + kh * K + (lid - K);
+              store = owns_qk;
+            } else {
+              ch = 2 * key_dim + h * V + (lid - 2 * K);
+              store = true;
+            }
+            const T *st = conv_in + size_t(ch) * TAPS;
+            const float *w = conv_w + size_t(ch) * TAPS;
+            const T x = qkv[ch];
+            float acc = 0.f;
+            for (int j = 1; j < TAPS; ++j) acc += static_cast<float>(st[j]) * w[j - 1];
+            acc += static_cast<float>(x) * w[TAPS - 1];
+            if (store) {
+              T *dst = conv_out + size_t(ch) * TAPS;
+              for (int j = 1; j < TAPS; ++j) dst[j - 1] = st[j];
+              dst[TAPS - 1] = x;
+            }
+            const float r = static_cast<float>(static_cast<T>(acc));
+            const float y = static_cast<float>(static_cast<T>(r / (1.f + sycl::exp(-r))));
+            if (lid < K) {
+              s_q[lid] = y;
+            } else if (lid < 2 * K) {
+              s_k[lid - K] = y;
+            } else {
+              s_v[lid - 2 * K] = y;
+            }
+          }
+          sycl::group_barrier(it.get_group());
+
+          // 2. Norm factors of k and q, and their raw dot.
+          if (sgi < 3) {
+            float acc = 0.f;
+            for (int i = lane; i < K; i += SG) {
+              acc += sgi == 0 ? s_k[i] * s_k[i] : sgi == 1 ? s_q[i] * s_q[i] : s_k[i] * s_q[i];
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) s_sc[sgi] = acc;
+          }
+          sycl::group_barrier(it.get_group());
+          const float k_inv = sycl::rsqrt(s_sc[0] + 1e-6f);
+          const float q_inv = sycl::rsqrt(float(K)) * sycl::rsqrt(s_sc[1] + 1e-6f);
+          const float kq = s_sc[2] * k_inv * q_inv;
+
+          const float beta_t = 1.f / (1.f + sycl::exp(-static_cast<float>(bp[h])));
+          const float xa = static_cast<float>(ap[h]) + dt_bias[h];
+          const float softplus = xa > 20.f ? xa : sycl::log1p(sycl::exp(xa));
+          const float decay = sycl::exp(neg_a[h] * softplus);
+
+          // 3. This lane's column `c`, rows `rg * RPL ..`.
+          const int rg = sgi / NCG;
+          const int c = (sgi % NCG) * SG + lane;
+          const int r0 = rg * RPL;
+          const float *sti = st_in + size_t(h) * K * V;
+          float *sto = st_out + size_t(h) * K * V;
+          float st[RPL];
+          float a = 0.f, b = 0.f;
+#pragma unroll
+          for (int i = 0; i < RPL; ++i) {
+            st[i] = sti[size_t(r0 + i) * V + c];
+            a += st[i] * s_k[r0 + i];
+            b += st[i] * s_q[r0 + i];
+          }
+          s_a[rg * V + c] = a * k_inv;
+          s_b[rg * V + c] = b * q_inv;
+          sycl::group_barrier(it.get_group());
+          float sa = 0.f, sb = 0.f;
+#pragma unroll
+          for (int g = 0; g < G; ++g) {
+            sa += s_a[g * V + c];
+            sb += s_b[g * V + c];
+          }
+          const float delta = (s_v[c] - decay * sa) * beta_t;
+          const float o = static_cast<float>(static_cast<T>(decay * sb + delta * kq));
+          const float kd = delta * k_inv;
+#pragma unroll
+          for (int i = 0; i < RPL; ++i) {
+            sto[size_t(r0 + i) * V + c] = decay * st[i] + s_k[r0 + i] * kd;
+          }
+
+          // 4. Gated RMS norm over the head's outputs (row group 0 holds them).
+          if (rg == 0) {
+            const float ss = sycl::reduce_over_group(sg, o * o, sycl::plus<float>());
+            if (lane == 0) s_sc[4 + sgi] = ss;
+          }
+          sycl::group_barrier(it.get_group());
+          if (rg == 0) {
+            float ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < NCG; ++i) ss += s_sc[4 + i];
+            const float m = sycl::sqrt(ss / float(V) + eps);
+            const float n = static_cast<float>(static_cast<T>(o / m));
+            const float nw = static_cast<float>(static_cast<T>(n * norm_w[c]));
+            const float zf = static_cast<float>(zp[size_t(h) * V + c]);
+            const float gt =
+                sigmoid_gate ? 1.f / (1.f + sycl::exp(-zf)) : zf / (1.f + sycl::exp(-zf));
+            yp[size_t(h) * V + c] = static_cast<T>(nw * gt);
+          }
+        });
+  });
+}
 } // namespace
 
 template <int KT>
@@ -556,6 +715,23 @@ extern "C" int crane_gdn_decode_sycl(void *queue, int dtype, const void *qkv, co
     if (V % SG_COLS != 0 || V < 64 || V > 256 || Hk <= 0 || Hv % Hk != 0 ||
         (dtype != 0 && dtype != 1)) {
       return 2;
+    }
+    // The column-major kernel where its shapes apply (`CRANE_GDN_DECODE_ROWS=1`
+    // keeps the older one, for A/B).
+    if (K == 128 && V == 128 && 2 * K + V <= 1024 && std::getenv("CRANE_GDN_DECODE_ROWS") == nullptr) {
+      auto cols = [&]<typename T>() {
+        gdn_decode_cols_launch<128, 128, T>(
+            sq, static_cast<const T *>(qkv), static_cast<const T *>(conv_in), conv_w,
+            static_cast<T *>(conv_out), static_cast<const T *>(a), static_cast<const T *>(b),
+            static_cast<const T *>(z), neg_a, dt_bias, norm_w, eps, act == 1, state_in, state_out,
+            static_cast<T *>(y), Hk, Hv, key_dim, chunked != 0);
+      };
+      if (dtype == 0) {
+        cols.template operator()<float>();
+      } else {
+        cols.template operator()<sycl::half>();
+      }
+      return 0;
     }
     auto run = [&]<int R, typename T>() {
       gdn_decode_launch<R, SG_COLS, T>(

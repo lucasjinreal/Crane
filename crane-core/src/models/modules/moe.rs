@@ -346,6 +346,11 @@ pub struct SparseMoeBlock {
     /// `SparseMoeBlock` stays `Sync`; lock contention is a non-issue since
     /// nothing calls `forward` concurrently on the same block today.
     routing: Mutex<MoeRouting>,
+    /// The router weight as BF16 for the SYCL decode router, built at load
+    /// for GGUF models (else on first use), and only where that is exact:
+    /// `None` when any F32 value has nonzero low bits (see
+    /// [`Self::decode_router_weight`]).
+    router_bf16: std::sync::OnceLock<Option<Tensor>>,
     /// Shared expert added to every token's routed output; `None` for
     /// plain Qwen3-style `MoE`.
     shared_expert: Option<Box<SharedExpert>>,
@@ -585,6 +590,7 @@ impl SparseMoeBlock {
             packed_gate_up_exps: None,
             packed_down_exps: None,
             routing: Mutex::new(MoeRouting::new()),
+            router_bf16: std::sync::OnceLock::new(),
             shared_expert,
             iquant_experts: None,
         };
@@ -681,10 +687,19 @@ impl SparseMoeBlock {
             packed_gate_up_exps,
             packed_down_exps,
             routing: Mutex::new(MoeRouting::new()),
+            router_bf16: std::sync::OnceLock::new(),
             shared_expert,
             iquant_experts,
         };
         block.fold_shared_gate_into_router()?;
+        // At load, not on the first decode token: it syncs per layer, and
+        // its kernels' first use compiles them (~2 s over 40 layers).
+        #[cfg(feature = "sycl")]
+        if let LinearLayer::Standard(router) = &block.gate
+            && router.weight().device().is_sycl()
+        {
+            block.decode_router_weight(router.weight())?;
+        }
         block.log_dispatch_decision();
         Ok(block)
     }
@@ -2781,6 +2796,10 @@ impl SparseMoeBlock {
         xs: &Tensor,
         shared_gate_logit: &mut Option<Tensor>,
     ) -> Result<(Tensor, bool)> {
+        #[cfg(feature = "sycl")]
+        if let Some(out) = self.sycl_decode(xs)? {
+            return Ok((out, true));
+        }
         let original_dims = xs.dims().to_vec();
         let Some(&hidden_size) = original_dims.last() else {
             candle_core::bail!("SparseMoeBlock input must have at least one dimension");
@@ -2954,6 +2973,143 @@ impl SparseMoeBlock {
             output.reshape(original_dims)
         })
         .map(|routed| (routed, false))
+    }
+}
+
+#[cfg(feature = "sycl")]
+impl SparseMoeBlock {
+    /// The router weight the SYCL decode router reads: a BF16 copy of the
+    /// F32 `weight` when converting it is exact (GGUF routers are BF16
+    /// checkpoints widened to F32), which halves the bytes it streams with
+    /// the same products; else `weight` itself. Checked once, on the device.
+    fn decode_router_weight<'a>(&'a self, weight: &'a Tensor) -> Result<&'a Tensor> {
+        if self.router_bf16.get().is_none() {
+            let exact = if weight.dtype() == DType::F32 {
+                let bf = weight.to_dtype(DType::BF16)?;
+                let back = bf.to_dtype(DType::F32)?;
+                let diff = back
+                    .ne(weight)?
+                    .to_dtype(DType::F32)?
+                    .sum_all()?
+                    .to_scalar::<f32>()?;
+                (diff == 0.0).then_some(bf)
+            } else {
+                None
+            };
+            // A racing caller computed the same thing; either copy serves.
+            let _ = self.router_bf16.set(exact);
+        }
+        Ok(self
+            .router_bf16
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap_or(weight))
+    }
+
+    /// One decode token on SYCL in three launches: the router and routing
+    /// fused ([`route_decode_sycl`]), then the packed routed experts with the
+    /// shared expert folded in ([`moe_decode`]), in place of the cast,
+    /// router GEMV, routing, shared expert and routed gate / up / down /
+    /// `SwiGLU` / combine chain. The routed experts' arithmetic is unchanged;
+    /// the router sums in another order and the shared expert reads float
+    /// activations rather than int8. Applies to packed experts whose gate and
+    /// up share a type, an F32 router, and a `Q8_0` shared expert (gate folded
+    /// into the router, gate and up fused) as wide as the routed ones.
+    /// `CRANE_MOE_DECODE_FUSED=0` turns it off. `None` where it does not apply.
+    ///
+    /// [`route_decode_sycl`]: crate::ops::fused_ops::topk_moe::route_decode_sycl
+    /// [`moe_decode`]: crate::ops::quant_iq::sycl::moe_decode
+    fn sycl_decode(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        use crate::ops::linear::QuantizedLinear;
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let Some(&hidden) = xs.dims().last() else {
+            return Ok(None);
+        };
+        let Some(packed) = &self.iquant_experts else {
+            return Ok(None);
+        };
+        let (gate, up, down) = (&packed.gate, &packed.up, &packed.down);
+        let LinearLayer::Standard(router) = &self.gate else {
+            return Ok(None);
+        };
+        let on = *ENABLED
+            .get_or_init(|| std::env::var("CRANE_MOE_DECODE_FUSED").map_or(true, |v| v != "0"));
+        if !on
+            || !xs.device().is_sycl()
+            || xs.elem_count() != hidden
+            || !gate.device().same_device(xs.device())
+            || gate.ty() != up.ty()
+            || gate.cols() != hidden
+            || down.rows() != hidden
+            || down.cols() != gate.rows()
+            || router.bias().is_some()
+        {
+            return Ok(None);
+        }
+        let rows = gate.rows();
+        let q8 = |l: &LinearLayer, shape: (usize, usize)| match l {
+            LinearLayer::Quantized(QuantizedLinear {
+                matmul: QMatMul::QTensor(w),
+                bias: None,
+            }) if w.dtype() == GgmlDType::Q8_0 && w.shape().dims2().ok() == Some(shape) => w
+                .device_ptr()
+                .ok()
+                .map(<*const u8>::cast::<std::ffi::c_void>),
+            _ => None,
+        };
+        let shared = match self.shared_expert.as_deref() {
+            None => None,
+            Some(SharedExpert {
+                gate_up:
+                    SharedGateUp::Fused {
+                        gate_up_proj,
+                        intermediate_size,
+                    },
+                down_proj,
+                gate: None,
+            }) if *intermediate_size == rows => {
+                match (
+                    q8(gate_up_proj, (2 * rows, hidden)),
+                    q8(down_proj, (hidden, rows)),
+                ) {
+                    (Some(gu), Some(d)) => Some((gu, d)),
+                    _ => return Ok(None),
+                }
+            },
+            Some(_) => return Ok(None),
+        };
+        let n_experts = gate.experts();
+        if router.weight().dims2()? != (n_experts + usize::from(shared.is_some()), hidden) {
+            return Ok(None);
+        }
+        let router_w = self.decode_router_weight(router.weight())?;
+        let Some((ids, wts, logits)) = prof::timed(Span::MoeRouter, || {
+            crate::ops::fused_ops::topk_moe::route_decode_sycl(
+                xs,
+                router_w,
+                n_experts,
+                self.num_experts_per_tok,
+                self.norm_topk_prob,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let logit = logits.narrow(0, n_experts.min(logits.dim(0)? - 1), 1)?;
+        let out = prof::timed(Span::MoeFused, || {
+            crate::ops::quant_iq::sycl::moe_decode(
+                xs,
+                &ids,
+                &wts,
+                (gate.packed(), up.packed(), gate.ty()),
+                (down.packed(), down.ty()),
+                [rows, hidden],
+                shared.map(|(gu, d)| (gu, d, &logit)),
+                xs.dtype(),
+            )
+        })?;
+        out.map(|o| o.reshape(xs.dims())).transpose()
     }
 }
 
@@ -4234,6 +4390,7 @@ mod tests {
                 QTensor::quantize(&down_packed, GgmlDType::F32).expect("quantize down"),
             )),
             routing: Mutex::new(MoeRouting::new()),
+            router_bf16: std::sync::OnceLock::new(),
             shared_expert: None,
             iquant_experts: None,
         }

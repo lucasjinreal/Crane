@@ -21,6 +21,12 @@
 //! blocking (a host round-trip, a kernel that waits) charges the whole drained
 //! queue to itself, which is how the GDN `qkv` span once read ~10-19 ms.
 //!
+//! On SYCL, `CRANE_PROF_DEVICE=1` (with `CANDLE_SYCL_PROFILE=1`, which gives
+//! the queue device timestamps) attributes GPU time without the syncs: each
+//! span brackets its work with two queue markers, read once the pass has
+//! synchronized. The pass then runs as it normally would, so span times are
+//! the device time of exactly that work, nested spans included.
+//!
 //! Everything here compiles to a predictable-branch no-op when the variable is
 //! unset: [`timed`] calls the closure directly and [`pass`] returns `None`.
 
@@ -220,8 +226,61 @@ fn sync_spans() -> bool {
     })
 }
 
-/// The device of the pass in progress, for [`sync_spans`].
+/// `CRANE_PROF_DEVICE=1`: span times are device time, from queue markers
+/// (SYCL only; see the module docs).
+fn device_spans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "sycl")
+            && enabled()
+            && std::env::var("CRANE_PROF_DEVICE").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+    })
+}
+
+/// The device of the pass in progress, for [`sync_spans`] and
+/// [`device_spans`].
 static SYNC_DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+
+#[cfg(feature = "sycl")]
+type DeviceMarker = candle_core::sycl_backend::k::Marker;
+#[cfg(not(feature = "sycl"))]
+type DeviceMarker = ();
+
+/// Spans bracketed by markers in the pass in progress, resolved by
+/// [`PassTimer::finish`] after its sync.
+static PENDING: Mutex<Vec<(Span, DeviceMarker, DeviceMarker)>> = Mutex::new(Vec::new());
+
+fn marker() -> Option<DeviceMarker> {
+    #[cfg(feature = "sycl")]
+    if let Ok(dev) = SYNC_DEVICE.lock()
+        && let Some(Device::Sycl(dev)) = dev.as_ref()
+    {
+        return dev.queue().marker();
+    }
+    None
+}
+
+/// Charge each pending span its device time; `false` when the markers carry
+/// no timestamps (the queue was created without `CANDLE_SYCL_PROFILE=1`).
+fn resolve_markers() -> bool {
+    let Ok(mut pending) = PENDING.lock() else {
+        return true;
+    };
+    #[cfg_attr(not(feature = "sycl"), allow(unused_mut))]
+    let mut ok = true;
+    for (span, start, end) in pending.drain(..) {
+        #[cfg(feature = "sycl")]
+        match (start.ns(), end.ns()) {
+            (Some(a), Some(b)) => {
+                SPAN_NS[span as usize].fetch_add(b.saturating_sub(a), Ordering::Relaxed);
+            },
+            _ => ok = false,
+        }
+        #[cfg(not(feature = "sycl"))]
+        let _ = (span, start, end);
+    }
+    ok
+}
 
 fn sync_span_device() {
     if !sync_spans() {
@@ -255,6 +314,19 @@ fn report_every() -> u64 {
 pub fn timed<T>(span: Span, f: impl FnOnce() -> T) -> T {
     if !enabled() {
         return f();
+    }
+    if device_spans() {
+        // A span inside a recorded graph has no markers; it is not timed.
+        let Some(start) = marker() else {
+            return f();
+        };
+        let out = f();
+        if let Some(end) = marker()
+            && let Ok(mut pending) = PENDING.lock()
+        {
+            pending.push((span, start, end));
+        }
+        return out;
     }
     sync_span_device();
     let t0 = Instant::now();
@@ -307,7 +379,7 @@ pub fn pass(seq_len: usize, device: &Device) -> Option<PassTimer> {
     if !enabled() {
         return None;
     }
-    if sync_spans() {
+    if sync_spans() || device_spans() {
         if let Ok(mut dev) = SYNC_DEVICE.lock() {
             *dev = Some(device.clone());
         }
@@ -336,6 +408,14 @@ impl PassTimer {
             return;
         }
         let wall = self.start.elapsed();
+        if device_spans() && !resolve_markers() {
+            static HINT: std::sync::Once = std::sync::Once::new();
+            HINT.call_once(|| {
+                prof_log!(
+                    "[crane-prof] CRANE_PROF_DEVICE needs CANDLE_SYCL_PROFILE=1 for device timestamps"
+                );
+            });
+        }
 
         // Decode is a single token; anything longer is a prefill (chunk).
         let kind = usize::from(self.seq_len > 1);
