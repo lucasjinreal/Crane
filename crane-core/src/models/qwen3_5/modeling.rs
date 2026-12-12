@@ -76,6 +76,14 @@ impl Qwen35RmsNorm {
     }
 }
 
+impl Qwen35RmsNorm {
+    /// The scale (unit offset folded in) and epsilon, for fused kernels.
+    #[cfg(feature = "sycl")]
+    pub(crate) fn parts(&self) -> (&Tensor, f32) {
+        (&self.alpha, self.eps)
+    }
+}
+
 impl Module for Qwen35RmsNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         if matches!(x.dtype(), DType::BF16 | DType::F16) {
@@ -592,6 +600,88 @@ impl FullAttention {
     /// # Errors
     ///
     /// Returns an error if the forward pass fails.
+    /// [`Self::forward`] for one token on SYCL as two fused kernels (see
+    /// [`crate::ops::attn_sycl`]), appending its K/V to `kv_cache`; or for a
+    /// speculative verify's block of up to [`MAX_DECODE_TOKENS`] tokens, with
+    /// the projections batched and the attention run token by token, each
+    /// exactly as decoding it alone would. `rope` holds the tokens' rotary
+    /// rows; `masks[t]` is token `t`'s additive F32 mask over every cached
+    /// cell up to and including itself, `None` for all visible. Returns
+    /// `None`, with nothing appended, where the kernels do not apply
+    /// (`CRANE_ATTN_PORTABLE=1` forces that, to cross-check numerics against
+    /// the op chain).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a projection or a launch fails, or if the kernels
+    /// take the block's first token but not a later one.
+    #[cfg(all(feature = "sycl", not(any(feature = "cuda", feature = "rocm"))))]
+    pub fn forward_decode_sycl(
+        &self,
+        x: &Tensor,
+        rope: RopeSlice<'_>,
+        masks: &[Option<Tensor>],
+        kv_cache: &mut KvCache,
+    ) -> Result<Option<Tensor>> {
+        let (b_sz, seq_len, _) = x.dims3()?;
+        if b_sz != 1
+            || !(1..=MAX_DECODE_TOKENS).contains(&seq_len)
+            || masks.len() != seq_len
+            || !self.decode_sycl_applies(x)
+        {
+            return Ok(None);
+        }
+        let shape = (1, self.num_kv_heads, self.head_dim);
+        let Some((k_store, v_store, pos0)) =
+            kv_cache.reserve(shape, seq_len, DType::F16, x.device())?
+        else {
+            return Ok(None);
+        };
+        let q_proj = self.q_proj.forward(x)?;
+        let k_proj = self.k_proj.forward(x)?;
+        let v_proj = self.v_proj.forward(x)?;
+        let (q_alpha, eps) = self.q_norm.parts();
+        let (k_alpha, _) = self.k_norm.parts();
+        let (q_alpha, k_alpha) = (q_alpha.to_dtype(DType::F32)?, k_alpha.to_dtype(DType::F32)?);
+        let y = crate::ops::attn_sycl::attn_decode_sycl(&crate::ops::attn_sycl::DecodeAttn {
+            q_proj: &q_proj,
+            k_proj: &k_proj,
+            v_proj: &v_proj,
+            q_alpha: &q_alpha,
+            k_alpha: &k_alpha,
+            eps,
+            cos: rope.cos,
+            sin: rope.sin,
+            rot_dim: rope.rot_dim,
+            k_store: &k_store,
+            v_store: &v_store,
+            pos: pos0,
+            masks,
+            heads: self.num_heads,
+            kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+        })?;
+        let Some(y) = y else {
+            // Not covered after all: give the reserved slots back.
+            kv_cache.truncate(pos0);
+            return Ok(None);
+        };
+        self.o_proj.forward(&y).map(Some)
+    }
+
+    /// Whether [`Self::forward_decode_sycl`] takes `x` (`[1, tokens,
+    /// hidden]`) as far as the layer and dtype go: callers that prepare
+    /// per-token state for it (masks) can check first.
+    #[cfg(all(feature = "sycl", not(any(feature = "cuda", feature = "rocm"))))]
+    #[must_use]
+    pub fn decode_sycl_applies(&self, x: &Tensor) -> bool {
+        self.has_output_gate
+            && x.dtype() == DType::F16
+            && self.attn_dtype.is_none_or(|dt| dt == DType::F16)
+            && x.device().is_sycl()
+            && !std::env::var_os("CRANE_ATTN_PORTABLE").is_some_and(|v| v == "1")
+    }
+
     // q/k/v/b/h/s/d are standard ML tensor-shape notation (query, key, value,
     // batch, heads, seq_len, head_dim), matching the terminology used
     // throughout this function's comments.
@@ -730,6 +820,10 @@ impl FullAttention {
 /// `heads x queries x context`, so [`grouped_sdpa`] walks a chunk's queries in
 /// slices sized by [`attn_query_slice`].
 const ATTN_QUERY_CHUNK: usize = 512;
+
+/// Most tokens [`FullAttention::forward_decode_sycl`] takes in one call: a
+/// speculative verify's block.
+pub const MAX_DECODE_TOKENS: usize = 8;
 
 /// Bytes of attention scores one slice may produce (f16 or f32 alike, as a
 /// bound): keeps a 512-query slice of 24 heads up to ~2.7k context and
@@ -1209,6 +1303,104 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "sycl", not(any(feature = "cuda", feature = "rocm"))))]
+mod sycl_decode_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::models::qwen3_5::kv_cache::KvCacheKind;
+
+    /// The fused decode path against the op chain over enough steps to grow
+    /// the cache past its first allocation, with and without a sparse mask.
+    #[test]
+    fn sycl_decode_attention_matches_op_chain() -> Result<()> {
+        let Ok(dev) = Device::new_sycl(0) else {
+            return Ok(());
+        };
+        let (heads, kv_heads, head_dim, hidden, rot) = (16, 2, 256, 512, 64);
+        let steps = 270;
+        let f16 = |t: Tensor| t.to_dtype(DType::F16);
+        let mut w = HashMap::new();
+        let mut lin = |name: &str, out: usize, inp: usize| -> Result<()> {
+            let t = (Tensor::randn(0f32, 1.0, (out, inp), &dev)? / (inp as f64).sqrt())?;
+            w.insert(format!("{name}.weight"), f16(t)?);
+            Ok(())
+        };
+        lin("q_proj", heads * head_dim * 2, hidden)?;
+        lin("k_proj", kv_heads * head_dim, hidden)?;
+        lin("v_proj", kv_heads * head_dim, hidden)?;
+        lin("o_proj", hidden, heads * head_dim)?;
+        for n in ["q_norm", "k_norm"] {
+            w.insert(
+                format!("{n}.weight"),
+                f16(Tensor::randn(0f32, 0.2, head_dim, &dev)?)?,
+            );
+        }
+        let vb = VarBuilder::from_tensors(w, DType::F16, &dev);
+        let dims = AttentionDims {
+            num_heads: heads,
+            num_kv_heads: kv_heads,
+            head_dim,
+            rms_norm_eps: 1e-6,
+            output_gate: true,
+        };
+        let attn = FullAttention::load_dims(dims, hidden, &vb, None)?;
+        let angles = (Tensor::arange(0f32, steps as f32, &dev)?
+            .unsqueeze(1)?
+            .broadcast_mul(&Tensor::rand(0f32, 1.0, (1, rot / 2), &dev)?))?;
+        let (cos_t, sin_t) = (angles.cos()?, angles.sin()?);
+
+        for masked in [false, true] {
+            let mut chain = KvCache::new(KvCacheKind::Fp);
+            let mut fused = KvCache::new(KvCacheKind::Fp);
+            let mut worst = 0f32;
+            for pos in 0..steps {
+                let x = f16(Tensor::randn(0f32, 1.0, (1, 1, hidden), &dev)?)?;
+                let cos = cos_t.narrow(0, pos, 1)?;
+                let sin = sin_t.narrow(0, pos, 1)?;
+                let rope = || RopeSlice {
+                    cos: &cos,
+                    sin: &sin,
+                    rot_dim: rot,
+                };
+                let cells = pos + 1;
+                // Hide about half of the past cells, never the token itself.
+                let mask = if masked {
+                    let hide = Tensor::rand(0f32, 1.0, cells, &dev)?.ge(0.5)?;
+                    let keep = Tensor::arange(0u32, cells as u32, &dev)?.eq(pos as u32)?;
+                    let hide = (hide.to_dtype(DType::F32)? * (1.0 - keep.to_dtype(DType::F32)?))?;
+                    Some(hide.ge(0.5)?.where_cond(
+                        &Tensor::full(f32::NEG_INFINITY, cells, &dev)?,
+                        &Tensor::zeros(cells, DType::F32, &dev)?,
+                    )?)
+                } else {
+                    None
+                };
+                let chain_mask = match &mask {
+                    Some(m) => m.clone(),
+                    None => Tensor::zeros(cells, DType::F32, &dev)?,
+                }
+                .to_dtype(DType::F16)?
+                .reshape((1, 1, 1, cells))?;
+                let want = attn.forward(&x, rope(), Some(&chain_mask), Some(&mut chain))?;
+                let got = attn
+                    .forward_decode_sycl(&x, rope(), std::slice::from_ref(&mask), &mut fused)?
+                    .expect("fused path covers this layer");
+                assert_eq!(fused.len(), chain.len());
+                let want = want.to_dtype(DType::F32)?;
+                let diff = (got.to_dtype(DType::F32)? - &want)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                worst = worst.max(diff / scale);
+            }
+            assert!(worst < 5e-3, "masked={masked}: worst relative diff {worst}");
         }
         Ok(())
     }

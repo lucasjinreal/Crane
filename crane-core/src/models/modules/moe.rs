@@ -4,7 +4,6 @@ use crate::device::{format_budget, query_gpu_memory};
 use crate::models::hunyuan_dense::modeling::Gguf;
 use crate::ops::linear::LinearLayer;
 use crate::quantized::iquant::IQuantExperts;
-#[cfg(not(feature = "rocm"))]
 use crate::utils::DeviceExt;
 use crate::utils::prof::{self, Span};
 use candle_core::quantized::k_quants::{
@@ -291,8 +290,7 @@ impl SharedExpert {
     /// `gate_logit` is this block's gate logit per token (`[tokens, 1]`)
     /// when the router computed it; required exactly when `gate` is `None`.
     fn forward(&self, xs: &Tensor, gate_logit: Option<Tensor>) -> Result<Tensor> {
-        let h = self.gate_up.forward(xs)?;
-        let out = self.down_proj.forward(&h)?;
+        let out = self.ungated(xs)?;
         let logit = match (&self.gate, gate_logit) {
             (Some(gate), _) => gate.forward(xs)?,
             (None, Some(logit)) => {
@@ -303,6 +301,11 @@ impl SharedExpert {
             (None, None) => candle_core::bail!("shared expert gate logit missing"),
         };
         out.broadcast_mul(&candle_nn::ops::sigmoid(&logit)?)
+    }
+
+    /// The expert's output before its sigmoid gate.
+    fn ungated(&self, xs: &Tensor) -> Result<Tensor> {
+        self.down_proj.forward(&self.gate_up.forward(xs)?)
     }
 }
 
@@ -342,6 +345,11 @@ pub struct SparseMoeBlock {
     /// `SparseMoeBlock` stays `Sync`; lock contention is a non-issue since
     /// nothing calls `forward` concurrently on the same block today.
     routing: Mutex<MoeRouting>,
+    /// The router weight as BF16 for the SYCL decode router, built at load
+    /// for GGUF models (else on first use), and only where that is exact:
+    /// `None` when any F32 value has nonzero low bits (see
+    /// [`Self::decode_router_weight`]).
+    router_bf16: std::sync::OnceLock<Option<Tensor>>,
     /// Shared expert added to every token's routed output; `None` for
     /// plain Qwen3-style `MoE`.
     shared_expert: Option<Box<SharedExpert>>,
@@ -401,9 +409,19 @@ impl PackedIQuantExperts {
         topk_ids: &Tensor,
         topk_weights: &Tensor,
         out_dtype: DType,
+        shared: Option<(&Tensor, &Tensor)>,
     ) -> Result<Tensor> {
-        use crate::ops::fused_ops::moe_combine::moe_combine;
+        use crate::ops::fused_ops::moe_combine::{moe_combine, moe_combine_shared};
         use crate::ops::fused_ops::swiglu::swiglu;
+
+        // `shared` is a shared expert's ungated output and gate logit, added
+        // in the combine (see `moe_combine_shared`).
+        let combine = |down: &Tensor, rows: Option<&Tensor>| match shared {
+            Some((out, logit)) => {
+                moe_combine_shared(down, rows, topk_weights, out_dtype, out, logit)
+            },
+            None => moe_combine(down, rows, topk_weights, out_dtype),
+        };
 
         let top_k = topk_ids.dim(1)?;
         let ids = topk_ids.flatten_all()?;
@@ -436,24 +454,26 @@ impl PackedIQuantExperts {
                     &plan,
                     PlanLayout::PlanOrder,
                 )?;
-                return moe_combine(
-                    &down.remove(0),
-                    Some(&plan.position()?),
-                    topk_weights,
-                    out_dtype,
-                );
+                return combine(&down.remove(0), Some(&plan.position()?));
             }
         }
         #[cfg(feature = "cuda")]
         if let Some(out) = self.grouped_forward(xs_f32, topk_ids, topk_weights, out_dtype)? {
-            return Ok(out);
+            return match shared {
+                Some((shared, logit)) => {
+                    out + shared.broadcast_mul(&candle_nn::ops::sigmoid(
+                        &logit.to_dtype(shared.dtype())?,
+                    )?)?
+                },
+                None => Ok(out),
+            };
         }
         // Every routed expert of a token reads that token's row.
         let gate = self.gate.forward_indexed(xs_f32, &ids, top_k)?;
         let up = self.up.forward_indexed(xs_f32, &ids, top_k)?;
         let hidden = swiglu(&gate, &up)?;
         let down = self.down.forward_indexed(&hidden, &ids, 1)?;
-        moe_combine(&down, None, topk_weights, out_dtype)
+        combine(&down, None)
     }
 }
 
@@ -569,6 +589,7 @@ impl SparseMoeBlock {
             packed_gate_up_exps: None,
             packed_down_exps: None,
             routing: Mutex::new(MoeRouting::new()),
+            router_bf16: std::sync::OnceLock::new(),
             shared_expert,
             iquant_experts: None,
         };
@@ -665,10 +686,19 @@ impl SparseMoeBlock {
             packed_gate_up_exps,
             packed_down_exps,
             routing: Mutex::new(MoeRouting::new()),
+            router_bf16: std::sync::OnceLock::new(),
             shared_expert,
             iquant_experts,
         };
         block.fold_shared_gate_into_router()?;
+        // At load, not on the first decode token: it syncs per layer, and
+        // its kernels' first use compiles them (~2 s over 40 layers).
+        #[cfg(feature = "sycl")]
+        if let LinearLayer::Standard(router) = &block.gate
+            && router.weight().device().is_sycl()
+        {
+            block.decode_router_weight(router.weight())?;
+        }
         block.log_dispatch_decision();
         Ok(block)
     }
@@ -2718,10 +2748,10 @@ fn batched_promote(
 impl Module for SparseMoeBlock {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let mut shared_gate_logit = None;
-        let routed = self.routed_forward(xs, &mut shared_gate_logit)?;
+        let (routed, shared_added) = self.routed_forward(xs, &mut shared_gate_logit)?;
         match &self.shared_expert {
-            Some(shared) => routed + shared.forward(xs, shared_gate_logit)?,
-            None => Ok(routed),
+            Some(shared) if !shared_added => routed + shared.forward(xs, shared_gate_logit)?,
+            _ => Ok(routed),
         }
     }
 }
@@ -2757,12 +2787,18 @@ impl SparseMoeBlock {
 
     /// The routed experts' output; when the router also computes the shared
     /// expert's gate (see [`Self::fold_shared_gate_into_router`]), that
-    /// logit is stored in `shared_gate_logit`.
+    /// logit is stored in `shared_gate_logit`. The flag is `true` when the
+    /// gated shared expert is already added in (fused into the combine on
+    /// SYCL), `false` when the caller still has to add it.
     fn routed_forward(
         &self,
         xs: &Tensor,
         shared_gate_logit: &mut Option<Tensor>,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, bool)> {
+        #[cfg(feature = "sycl")]
+        if let Some(out) = self.sycl_decode(xs)? {
+            return Ok((out, true));
+        }
         let original_dims = xs.dims().to_vec();
         let Some(&hidden_size) = original_dims.last() else {
             candle_core::bail!("SparseMoeBlock input must have at least one dimension");
@@ -2794,11 +2830,27 @@ impl SparseMoeBlock {
             })?;
 
         if let Some(packed) = &self.iquant_experts {
-            return prof::timed(Span::MoeFused, || {
+            // On SYCL the gated shared expert joins the routed experts'
+            // combine kernel, saving four launches per layer on decode.
+            let shared = match (&self.shared_expert, shared_gate_logit.as_ref()) {
+                (Some(shared), Some(logit)) if xs.device().is_sycl() => {
+                    let out = shared.ungated(xs)?.reshape(((), hidden_size))?;
+                    (out.dtype() == original_dtype).then(|| (out, logit.clone()))
+                },
+                _ => None,
+            };
+            let routed = prof::timed(Span::MoeFused, || {
                 packed
-                    .forward(&xs_f32, &topk_ids, &topk_weights, original_dtype)?
+                    .forward(
+                        &xs_f32,
+                        &topk_ids,
+                        &topk_weights,
+                        original_dtype,
+                        shared.as_ref().map(|(out, logit)| (out, logit)),
+                    )?
                     .reshape(original_dims.as_slice())
-            });
+            })?;
+            return Ok((routed, shared.is_some()));
         }
 
         // Batched packed-tensor MoE dispatch (GPU fused or CPU batched): 2
@@ -2811,7 +2863,7 @@ impl SparseMoeBlock {
             original_dtype,
             &original_dims,
         ) {
-            return result;
+            return result.map(|routed| (routed, false));
         }
 
         // Routing dispatch is CPU-side: topk indices and weights are pulled to
@@ -2919,6 +2971,152 @@ impl SparseMoeBlock {
             };
             output.reshape(original_dims)
         })
+        .map(|routed| (routed, false))
+    }
+}
+
+#[cfg(feature = "sycl")]
+impl SparseMoeBlock {
+    /// The router weight the SYCL decode router reads: a BF16 copy of the
+    /// F32 `weight` when converting it is exact (GGUF routers are BF16
+    /// checkpoints widened to F32), which halves the bytes it streams with
+    /// the same products; else `weight` itself. Checked once, on the device.
+    fn decode_router_weight<'a>(&'a self, weight: &'a Tensor) -> Result<&'a Tensor> {
+        if self.router_bf16.get().is_none() {
+            let exact = if weight.dtype() == DType::F32 {
+                let bf = weight.to_dtype(DType::BF16)?;
+                let back = bf.to_dtype(DType::F32)?;
+                let diff = back
+                    .ne(weight)?
+                    .to_dtype(DType::F32)?
+                    .sum_all()?
+                    .to_scalar::<f32>()?;
+                (diff == 0.0).then_some(bf)
+            } else {
+                None
+            };
+            // A racing caller computed the same thing; either copy serves.
+            let _ = self.router_bf16.set(exact);
+        }
+        Ok(self
+            .router_bf16
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap_or(weight))
+    }
+
+    /// One decode token (or a speculative verify's block of up to
+    /// [`MAX_ROUTE_TOKENS`] tokens, each computed as alone) on SYCL in three
+    /// launches: the router and routing
+    /// fused ([`route_decode_sycl`]), then the packed routed experts with the
+    /// shared expert folded in ([`moe_decode`]), in place of the cast,
+    /// router GEMV, routing, shared expert and routed gate / up / down /
+    /// `SwiGLU` / combine chain. The routed experts' arithmetic is unchanged;
+    /// the router sums in another order and the shared expert reads float
+    /// activations rather than int8. Applies to packed experts whose gate and
+    /// up share a type, an F32 router, and a `Q8_0` shared expert (gate folded
+    /// into the router, gate and up fused) as wide as the routed ones.
+    /// `CRANE_MOE_DECODE_FUSED=0` turns it off. `None` where it does not apply.
+    ///
+    /// [`route_decode_sycl`]: crate::ops::fused_ops::topk_moe::route_decode_sycl
+    /// [`MAX_ROUTE_TOKENS`]: crate::ops::fused_ops::topk_moe::MAX_ROUTE_TOKENS
+    /// [`moe_decode`]: crate::ops::quant_iq::sycl::moe_decode
+    fn sycl_decode(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        use crate::ops::linear::QuantizedLinear;
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let Some(&hidden) = xs.dims().last() else {
+            return Ok(None);
+        };
+        let Some(packed) = &self.iquant_experts else {
+            return Ok(None);
+        };
+        let (gate, up, down) = (&packed.gate, &packed.up, &packed.down);
+        let LinearLayer::Standard(router) = &self.gate else {
+            return Ok(None);
+        };
+        let on = *ENABLED
+            .get_or_init(|| std::env::var("CRANE_MOE_DECODE_FUSED").map_or(true, |v| v != "0"));
+        // One decode token, or a speculative verify's block of them.
+        let n_tok = xs.elem_count() / hidden.max(1);
+        if !on
+            || !xs.device().is_sycl()
+            || n_tok == 0
+            || n_tok > crate::ops::fused_ops::topk_moe::MAX_ROUTE_TOKENS
+            || xs.elem_count() != n_tok * hidden
+            || !gate.device().same_device(xs.device())
+            || gate.ty() != up.ty()
+            || gate.cols() != hidden
+            || down.rows() != hidden
+            || down.cols() != gate.rows()
+            || router.bias().is_some()
+        {
+            return Ok(None);
+        }
+        let rows = gate.rows();
+        let q8 = |l: &LinearLayer, shape: (usize, usize)| match l {
+            LinearLayer::Quantized(QuantizedLinear {
+                matmul: QMatMul::QTensor(w),
+                bias: None,
+            }) if w.dtype() == GgmlDType::Q8_0 && w.shape().dims2().ok() == Some(shape) => w
+                .device_ptr()
+                .ok()
+                .map(<*const u8>::cast::<std::ffi::c_void>),
+            _ => None,
+        };
+        let shared = match self.shared_expert.as_deref() {
+            None => None,
+            Some(SharedExpert {
+                gate_up:
+                    SharedGateUp::Fused {
+                        gate_up_proj,
+                        intermediate_size,
+                    },
+                down_proj,
+                gate: None,
+            }) if *intermediate_size == rows => {
+                match (
+                    q8(gate_up_proj, (2 * rows, hidden)),
+                    q8(down_proj, (hidden, rows)),
+                ) {
+                    (Some(gu), Some(d)) => Some((gu, d)),
+                    _ => return Ok(None),
+                }
+            },
+            Some(_) => return Ok(None),
+        };
+        let n_experts = gate.experts();
+        if router.weight().dims2()? != (n_experts + usize::from(shared.is_some()), hidden) {
+            return Ok(None);
+        }
+        let router_w = self.decode_router_weight(router.weight())?;
+        let Some((ids, wts, logits)) = prof::timed(Span::MoeRouter, || {
+            crate::ops::fused_ops::topk_moe::route_decode_sycl(
+                xs,
+                router_w,
+                n_experts,
+                self.num_experts_per_tok,
+                self.norm_topk_prob,
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        // The folded shared-expert gate: column `n_experts` of `[n_tok, n_rows]`.
+        let logit = logits.narrow(1, n_experts.min(logits.dim(1)? - 1), 1)?;
+        let out = prof::timed(Span::MoeFused, || {
+            crate::ops::quant_iq::sycl::moe_decode(
+                xs,
+                &ids,
+                &wts,
+                (gate.packed(), up.packed(), gate.ty()),
+                (down.packed(), down.ty()),
+                [rows, hidden],
+                shared.map(|(gu, d)| (gu, d, &logit)),
+                xs.dtype(),
+            )
+        })?;
+        out.map(|o| o.reshape(xs.dims())).transpose()
     }
 }
 
@@ -4199,6 +4397,7 @@ mod tests {
                 QTensor::quantize(&down_packed, GgmlDType::F32).expect("quantize down"),
             )),
             routing: Mutex::new(MoeRouting::new()),
+            router_bf16: std::sync::OnceLock::new(),
             shared_expert: None,
             iquant_experts: None,
         }
@@ -5890,7 +6089,7 @@ mod tests {
                 device.synchronize()?;
                 Ok((start.elapsed().as_secs_f64() * 1e3 / f64::from(iters), out))
             };
-            let (packed_ms, a) = time(&|| packed.forward(&xs, &ids, &weights, DType::BF16))?;
+            let (packed_ms, a) = time(&|| packed.forward(&xs, &ids, &weights, DType::BF16, None))?;
             let (fused_ms, b) = time(&|| {
                 SparseMoeBlock::fused_forward(
                     &xs,

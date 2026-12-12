@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+# Lets dependents' build scripts (`build_sycl_rpath.rs`) read the exact
+# directory this build put `libcrane_gdn_sycl.so` in, as
+# `DEP_CRANE_SYCL_LIB_DIR`.
+links = "crane_sycl"
 
 # Micro-benchmark for the fused GDN recurrence kernel. No `required-features`:
 # it needs `cuda` OR `rocm`, and that field is an AND — the binary itself
@@ -53,6 +57,7 @@ candle-transformers-default = { workspace = true, optional = true }
 candle-core-sycl = { workspace = true, optional = true }
 candle-nn-sycl = { workspace = true, optional = true }
 candle-transformers-sycl = { workspace = true, optional = true }
+candle-sycl-kernels = { workspace = true, optional = true }
 
 candle-core-rocm = { workspace = true, optional = true }
 candle-nn-rocm = { workspace = true, optional = true }
@@ -170,6 +175,7 @@ sycl = [
     "dep:candle-core-sycl",
     "dep:candle-nn-sycl",
     "dep:candle-transformers-sycl",
+    "dep:candle-sycl-kernels",
     "candle-core-sycl/sycl",
     "candle-nn-sycl/sycl",
     "candle-transformers-sycl/sycl",

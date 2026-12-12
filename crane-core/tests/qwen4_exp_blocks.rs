@@ -160,7 +160,7 @@ fn ple_matches_reference_in_one_shot_and_chunked() -> Result<()> {
     assert_eq!(rows, want_rows, "hashed rows");
 
     let emb = ple.embed(&mut state, &tokens, &Device::Cpu)?;
-    let out = ple.forward(hc_in, &emb, &mut state)?;
+    let out = ple.forward(hc_in, &emb, &mut state.conv)?;
     assert_close(&out, f.golden("ple_out"), "PLE one shot");
 
     // A 10-token prefill then one token at a time must give the same output.
@@ -169,7 +169,7 @@ fn ple_matches_reference_in_one_shot_and_chunked() -> Result<()> {
     let mut start = 0;
     for len in std::iter::once(10).chain(std::iter::repeat_n(1, tokens.len() - 10)) {
         let emb = ple.embed(&mut state, &tokens[start..start + len], &Device::Cpu)?;
-        outs.push(ple.forward(&hc_in.narrow(0, start, len)?, &emb, &mut state)?);
+        outs.push(ple.forward(&hc_in.narrow(0, start, len)?, &emb, &mut state.conv)?);
         start += len;
     }
     assert_close(&Tensor::cat(&outs, 0)?, f.golden("ple_out"), "PLE chunked");

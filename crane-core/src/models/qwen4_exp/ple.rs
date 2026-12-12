@@ -211,6 +211,15 @@ impl NgramHash {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NgramWindow(Vec<u32>);
 
+impl NgramWindow {
+    /// Slide past `tokens`, as [`NgramHash::rows`] does.
+    fn advance(&mut self, tokens: &[u32]) {
+        let n_prev = self.0.len();
+        self.0.extend_from_slice(tokens);
+        self.0.drain(..self.0.len() - n_prev);
+    }
+}
+
 /// Where the n-gram embedding rows live.
 pub enum NgramTable {
     /// A dense `[rows, head_dim]` tensor (HF checkpoints; tests).
@@ -431,6 +440,10 @@ pub struct PleState {
     /// Last `(kernel - 1) * dilation` conv inputs `[hist, hc * hidden]`;
     /// `None` before the first token (reads as zeros).
     pub conv: Option<Tensor>,
+    /// Set by [`Self::record`] for a speculative verify: the window before
+    /// its tokens, and (after [`PleLayer::forward`]) the conv's whole input
+    /// `[hist + seq, hc * hidden]`, so [`Self::rewind`] can keep a prefix.
+    undo: Option<(NgramWindow, Option<Tensor>)>,
 }
 
 impl PleState {
@@ -439,7 +452,37 @@ impl PleState {
         Self {
             window: hash.new_window(),
             conv: None,
+            undo: None,
         }
+    }
+
+    /// Remember what [`Self::rewind`] needs while the next tokens go in.
+    pub fn record(&mut self) {
+        self.undo = Some((self.window.clone(), None));
+    }
+
+    /// Keep only `kept`, the first tokens of those that went in since
+    /// [`Self::record`]: the window and conv history as if only they had.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if nothing was recorded or `kept` is longer than
+    /// what went in.
+    pub fn rewind(&mut self, kept: &[u32]) -> Result<()> {
+        let Some((mut window, trail)) = self.undo.take() else {
+            candle_core::bail!("PLE rewind without a recorded forward")
+        };
+        let (Some(trail), Some(conv)) = (trail, &self.conv) else {
+            candle_core::bail!("PLE rewind without the forward's conv input")
+        };
+        let hist = conv.dim(0)?;
+        if hist + kept.len() > trail.dim(0)? {
+            candle_core::bail!("PLE rewind past the recorded tokens")
+        }
+        window.advance(kept);
+        self.window = window;
+        self.conv = Some(trail.narrow(0, kept.len(), hist)?.contiguous()?);
+        Ok(())
     }
 }
 
@@ -591,6 +634,7 @@ impl PleLayer {
     /// PLE contribution for one sequence, to be added to `streams`
     /// (`[seq, hc * hidden]`). `embeddings` come from [`Self::embed`]; `conv`
     /// is the sequence's [`PleState::conv`], advanced past these positions.
+    /// Use [`Self::forward_state`] for a state that is recording.
     /// Device work only (the host side is all in [`Self::embed`]), so a
     /// single-token call can be captured in a CUDA graph.
     ///
@@ -603,17 +647,43 @@ impl PleLayer {
         embeddings: &Tensor,
         conv: &mut Option<Tensor>,
     ) -> Result<Tensor> {
+        self.forward_inner(streams, embeddings, conv, None)
+    }
+
+    /// [`Self::forward`] on a whole [`PleState`], keeping what its
+    /// [`PleState::rewind`] needs when it is recording.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::forward`].
+    pub fn forward_state(
+        &self,
+        streams: &Tensor,
+        embeddings: &Tensor,
+        state: &mut PleState,
+    ) -> Result<Tensor> {
+        let trail = state.undo.as_mut().map(|(_, trail)| trail);
+        self.forward_inner(streams, embeddings, &mut state.conv, trail)
+    }
+
+    /// [`Self::forward`], also leaving the conv's whole input in `trail`.
+    fn forward_inner(
+        &self,
+        streams: &Tensor,
+        embeddings: &Tensor,
+        conv: &mut Option<Tensor>,
+        trail: Option<&mut Option<Tensor>>,
+    ) -> Result<Tensor> {
         let (seq, wide) = streams.dims2()?;
-        let dtype = streams.dtype();
-        let embeddings = embeddings.to_dtype(dtype)?;
+        let embeddings = &embeddings.to_dtype(streams.dtype())?;
         let per_stream = (seq, self.hc_count, self.hidden);
 
         let key = self
             .norm_key
-            .forward(&self.key_proj.forward(&embeddings)?)?
+            .forward(&self.key_proj.forward(embeddings)?)?
             .reshape(per_stream)?;
         let query = self.norm_query.forward(streams)?.reshape(per_stream)?;
-        let value = self.value_proj.forward(&embeddings)?;
+        let value = self.value_proj.forward(embeddings)?;
 
         let scale = 1.0 / (self.hidden as f64).sqrt();
         let score = ((key * query)?.sum_keepdim(D::Minus1)? * scale)?;
@@ -623,14 +693,19 @@ impl PleLayer {
             .broadcast_mul(&value.unsqueeze(1)?)?
             .reshape((seq, wide))?;
 
-        let out = self.dilated_conv(&self.norm_conv.forward(&gated)?, conv)?;
+        let out = self.dilated_conv(&self.norm_conv.forward(&gated)?, conv, trail)?;
         gated + candle_nn::ops::silu(&out)?
     }
 
     /// Depthwise causal conv over time, dilated by `self.dilation`:
     /// `out[t] = sum_k w[:, k] * x[t - (K - 1 - k) * dilation]`, with the
     /// history of earlier calls in front so chunked prefill matches one shot.
-    fn dilated_conv(&self, x: &Tensor, history: &mut Option<Tensor>) -> Result<Tensor> {
+    fn dilated_conv(
+        &self,
+        x: &Tensor,
+        history: &mut Option<Tensor>,
+        trail: Option<&mut Option<Tensor>>,
+    ) -> Result<Tensor> {
         let (seq, wide) = x.dims2()?;
         let kernel = self.conv_weight.dim(1)?;
         let hist = (kernel - 1) * self.dilation;
@@ -651,6 +726,9 @@ impl PleLayer {
             });
         }
         *history = Some(padded.narrow(0, seq, hist)?.contiguous()?);
+        if let Some(trail) = trail {
+            *trail = Some(padded);
+        }
         out.ok_or_else(|| candle_core::Error::Msg("PLE conv kernel is empty".into()))
     }
 }
@@ -772,6 +850,23 @@ mod tests {
                 rows.extend(hash.rows(&mut window, &[t]).unwrap());
             }
             assert_eq!(rows, whole, "split at {split}");
+        }
+    }
+
+    /// A rewind's window: advancing the recorded one past the kept tokens is
+    /// the window hashing only them leaves.
+    #[test]
+    fn advanced_window_matches_hashing_the_prefix() {
+        let hash = small_hash();
+        let tokens = [4, 8, 1, 9, 2, 2, 7, 3];
+        let mut start = hash.new_window();
+        hash.rows(&mut start, &[5, 6]).unwrap();
+        for keep in 0..=tokens.len() {
+            let mut hashed = start.clone();
+            hash.rows(&mut hashed, &tokens[..keep]).unwrap();
+            let mut advanced = start.clone();
+            advanced.advance(&tokens[..keep]);
+            assert_eq!(advanced, hashed, "keep {keep}");
         }
     }
 

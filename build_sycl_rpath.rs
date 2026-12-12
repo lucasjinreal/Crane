@@ -7,9 +7,11 @@
 // this package's binaries, so bake those directories in as an rpath and the
 // binaries run straight from `target/release/`.
 //
-// The directories are siblings of this crate's own `OUT_DIR`
-// (`<target>/<profile>/build/<pkg>-<hash>/out`), and the dependencies' build
-// scripts have already run by the time this one does.
+// Both directories come from crane-core's `links` metadata (it forwards the
+// candle fork's). Without it, they are found as siblings of this crate's own
+// `OUT_DIR` (`<target>/<profile>/build/<pkg>-<hash>/out`), newest first,
+// since the dependencies' build scripts have already run by the time this one
+// does.
 #[allow(dead_code)]
 fn emit_sycl_rpath() {
     let Ok(out_dir) = std::env::var("OUT_DIR") else {
@@ -41,6 +43,27 @@ fn emit_sycl_rpath() {
         }
     }
     found.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
+    // crane-core says which of its build directories this build linked
+    // (`links` metadata). Every other `crane-core-*` one is dropped: a test
+    // build (`cargo test -p crane-core`, another feature set and so another
+    // directory) holds its own copy of the library, and by modification time
+    // it can outrank the one this binary was built against, kernels from
+    // different sources included.
+    //
+    // The same for the candle fork's directory, which crane-core forwards. It
+    // matters as much: this script reruns only when the directories it
+    // watches change, so a new `candle-sycl-kernels-*` build (a candle
+    // update) would otherwise never make it into the rpath.
+    for (var, lib) in [
+        ("DEP_CRANE_SYCL_LIB_DIR", "libcrane_gdn_sycl.so"),
+        ("DEP_CRANE_SYCL_CANDLE_LIB_DIR", "libcandle_sycl.so"),
+    ] {
+        println!("cargo::rerun-if-env-changed={var}");
+        if let Ok(exact) = std::env::var(var) {
+            found.retain(|(_, d)| !std::path::Path::new(d).join(lib).exists());
+            found.insert(0, (std::time::UNIX_EPOCH, exact));
+        }
+    }
 
     // `--disable-new-dtags` emits the old DT_RPATH rather than DT_RUNPATH:
     // RUNPATH applies only to the object carrying it, while RPATH is searched

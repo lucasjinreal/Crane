@@ -2,9 +2,9 @@
 
 /// Set up the SYCL runtime environment for the current process: put the
 /// oneAPI runtime directories on `LD_LIBRARY_PATH` (re-executing once if they
-/// are missing) and apply the Level-Zero adapter workaround below. Together
-/// these make a `--features sycl` binary runnable straight from
-/// `target/release/` with nothing sourced first.
+/// are missing), which makes a `--features sycl` binary runnable straight from
+/// `target/release/` with nothing sourced first. The Level Zero adapter is the
+/// runtime's default (V2); `UR_LOADER_USE_LEVEL_ZERO_V2=0` still selects V1.
 ///
 /// An rpath on the binary is not enough for `LD_LIBRARY_PATH`: the SYCL
 /// runtime `dlopen`s a Unified Runtime adapter whose `libumf.so.1` carries
@@ -20,21 +20,6 @@ pub fn ensure_sycl_runtime_env() {
     #[cfg(all(feature = "sycl", target_os = "linux"))]
     {
         use std::os::unix::process::CommandExt;
-
-        // oneAPI 2026.x defaults to the Level-Zero V2 adapter, which fails on
-        // the first kernel submission from an in-order USM queue on
-        // Battlemage (Arc Pro B70) with UR_RESULT_ERROR_UNSUPPORTED_FEATURE
-        // (44) — reproduces with a bare 10-line SYCL program, so it's a
-        // driver/adapter limitation, not a Crane bug. The UR loader reads
-        // this lazily (after main starts, not at process launch like
-        // LD_LIBRARY_PATH above), so a plain `set_var` is enough — no
-        // re-exec needed; an explicit override from the caller is left
-        // alone.
-        if std::env::var_os("UR_LOADER_USE_LEVEL_ZERO_V2").is_none() {
-            // SAFETY: called first thing in `main`, before any other thread
-            // exists to race this write.
-            unsafe { std::env::set_var("UR_LOADER_USE_LEVEL_ZERO_V2", "0") };
-        }
 
         const MARKER: &str = "CRANE_SYCL_ENV_APPLIED";
         if std::env::var_os(MARKER).is_some() {

@@ -28,6 +28,13 @@ pub struct GdnLayerCache {
     /// CUDA BF16 on sm_80+; `CRANE_GDN_FLA=0` or setting this field to false restores
     /// the legacy path. Other devices/dtypes keep their existing defaults.
     pub fla_numerics: bool,
+    /// Speculative verify: the next forward keeps the states after each of
+    /// its tokens in [`Self::history`], so [`Self::rewind`] can keep any
+    /// prefix of them.
+    pub record_history: bool,
+    /// The last forward's states after each token, when it recorded them:
+    /// `(conv [S, conv_dim, kernel], recurrent [S, Hv, K, V])`.
+    pub history: Option<(Tensor, Tensor)>,
 }
 
 impl GdnLayerCache {
@@ -53,6 +60,8 @@ impl GdnLayerCache {
             checkpoint_at: None,
             checkpoint: None,
             prefer_serial: false,
+            record_history: false,
+            history: None,
             fla_numerics: dtype == DType::BF16
                 && crate::utils::cuda_has_bf16(device)
                 && std::env::var("CRANE_GDN_FLA").map_or(true, |v| v != "0"),
@@ -81,6 +90,26 @@ impl GdnLayerCache {
         self.prefer_serial = false;
     }
 
+    /// Keep the first `keep` tokens of the last forward, which recorded its
+    /// [`Self::history`]: the states become those after token `keep - 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no history was recorded or `keep` is outside
+    /// `1..=S`.
+    pub fn rewind(&mut self, keep: usize) -> Result<()> {
+        let Some((conv, rec)) = self.history.take() else {
+            candle_core::bail!("GDN rewind without a recorded history")
+        };
+        let rows = conv.dim(0)?;
+        if keep == 0 || keep > rows {
+            candle_core::bail!("GDN rewind to {keep} of {rows} tokens")
+        }
+        self.conv_state = conv.narrow(0, keep - 1, 1)?;
+        self.recurrent_state = rec.narrow(0, keep - 1, 1)?;
+        Ok(())
+    }
+
     /// Zero out the state for reuse (e.g. between unrelated requests sharing a
     /// pre-allocated layer). Avoids re-allocating the underlying tensors.
     ///
@@ -103,6 +132,8 @@ impl Clone for GdnLayerCache {
             checkpoint: self.checkpoint.clone(),
             prefer_serial: self.prefer_serial,
             fla_numerics: self.fla_numerics,
+            record_history: self.record_history,
+            history: self.history.clone(),
         }
     }
 }
