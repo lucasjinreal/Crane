@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 use candle_core::Tensor;
 
 use super::backbone::{
-    forward_pair, Branch, EOS, FRAME, FRAME_IN, BOS_IN, START0, END0, DUR0, NE, F, RES,
+    forward_pair, stages_print, stages_reset, Branch, EOS, FRAME, FRAME_IN, BOS_IN, START0, END0, DUR0, NE, F, RES,
 };
 use super::grammar::{Grammar, Phase, draw};
 use super::mt19937::Draws;
@@ -419,6 +419,7 @@ impl Generator {
         let (ids, frames) = build_seg(&ec, x_dim);
         let (vids, vframes) = build_seg(&head_v, x_dim);
         let t_prof = std::time::Instant::now();
+        let t_pair = std::time::Instant::now();
         // c- and v-branch prefill share one stacked pass over the weights.
         let (z_first, z_v_first) = match v_branch.as_mut() {
             Some(v) => forward_pair(
@@ -432,6 +433,7 @@ impl Generator {
             )?,
             None => (c_branch.forward(bb, &ids, &frames)?, None),
         };
+        let pair_ms = t_pair.elapsed().as_secs_f64() * 1e3;
         let mut zc = z_first;
         if dump_pre1 {
             let zv0 = zc.flatten_all()?.to_vec1::<f32>()?;
@@ -460,6 +462,8 @@ impl Generator {
         let mut pause_frames = 0usize;
         let mut draws = Draws::new(seed);
         let mut gap_info: Option<(i32, f64, usize)> = None;
+        let mut refit_ms = 0f64;
+        let mut pause_ms = 0f64;
 
         if let Some(e) = e {
             // ---- reference-gap: skip the voice's trailing silence ----
@@ -524,10 +528,14 @@ impl Generator {
                 more.extend_from_slice(&pause_el);
             }
             let (mids, mframes) = build_seg(&more, x_dim);
+            let t_ref = std::time::Instant::now();
             zc = c_branch.forward(bb, &mids, &mframes)?;
+            refit_ms = t_ref.elapsed().as_secs_f64() * 1e3;
             if use_v && !pause_el.is_empty() {
                 let (pids, pframes) = build_seg(&pause_el, x_dim);
+                let t_pau = std::time::Instant::now();
                 zv = v_branch.as_mut().unwrap().forward(bb, &pids, &pframes)?;
+                pause_ms = t_pau.elapsed().as_secs_f64() * 1e3;
             }
             gram.phase = Phase::Pause;
             gram.until = until;
@@ -566,6 +574,10 @@ impl Generator {
             }
         }
         let prof = std::env::var_os("CRANE_NEUTTS_PROF").is_some();
+        if prof {
+            stages_print("prefill");
+            stages_reset();
+        }
         let prefill_ms = t_prof.elapsed().as_secs_f64() * 1e3;
         let mut step_ms = 0f64;
         let mut flow_ms = 0f64;
@@ -734,9 +746,9 @@ impl Generator {
             n_steps += 1;
         }
         if prof {
+            stages_print("decode");
             eprintln!(
-                "neutts_mini prof: prefill {prefill_ms:.1} ms, {n_steps} steps, \"
-                steps {step_ms:.1} ms ({:.2} ms/step), flow {flow_ms:.1} ms",
+                "neutts_mini prof: prefill {prefill_ms:.1} ms (pair {pair_ms:.1}, refit {refit_ms:.1}, pause {pause_ms:.1}), {n_steps} steps, steps {step_ms:.1} ms ({:.2} ms/step), flow {flow_ms:.1} ms",
                 step_ms / n_steps.max(1) as f64
             );
         }

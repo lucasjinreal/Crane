@@ -555,6 +555,109 @@ pub(crate) fn softmax_last(x: &Tensor) -> Result<Tensor> {
 // (matching ggml's `vec_dot_type = Q8_0` scheme) and dequantizes to f16 for
 // tensor-core gemm on CUDA. No manual activation quantization is needed.
 
+/// Env-gated stage accumulators for `CRANE_NEUTTS_PROF`: where a
+/// [`forward_pair`] call spends its time — quantized matmuls, the attention
+/// chain (narrow/scatter/attend/cat), or everything else (norms, rope, f16
+/// round trips, gating, build_input).
+pub static ST_GEMV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_OTHER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAGES_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `CRANE_NEUTTS_FUSED_ATTN=0` disables the fused CPU attention (default on,
+/// x86_64+AVX2 only — the kernel replicates candle's AVX2 `vec_sum` order).
+static FUSED_ATTN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn fused_attn_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        *FUSED_ATTN.get_or_init(|| {
+            if std::env::var("CRANE_NEUTTS_FUSED_ATTN").as_deref() == Ok("0") {
+                return false;
+            }
+            std::arch::is_x86_feature_detected!("avx2")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// One branch's attention for a segment: the fused CPU kernel when enabled
+/// (reads the KV cache storages in place, no narrow/permute/contiguous
+/// copies), else the candle op chain.
+#[allow(clippy::too_many_arguments)]
+fn branch_attn(
+    device: &Device,
+    q_r: &Tensor,
+    q_row0: usize,
+    n: usize,
+    br: &Branch,
+    layer: usize,
+    n_kv: usize,
+    scale: f64,
+    mask: &Tensor,
+    bb: &Backbone,
+    heads: usize,
+    dh: usize,
+    d: usize,
+) -> Result<Tensor> {
+    #[cfg(target_arch = "x86_64")]
+    // Decode segments only: at prefill-sized n, candle's tiled gemm beats
+    // the serial fused kernel (it amortizes rows × columns); the fused
+    // kernel's win is eliminating the ~64 µs/branch op-dispatch overhead.
+    if fused_attn_enabled() && matches!(device, Device::Cpu) && n <= 4 {
+        // SAFETY-free: storages are read through guards that live until the
+        // kernel returns; `n_past = n_kv - n` (build_input: n_kv = past + n).
+        crate::cpu_f32_slice!(_q_g, q_flat, q_r);
+        crate::cpu_f32_slice!(_k_g, k_flat, &br.k[layer]);
+        crate::cpu_f32_slice!(_v_g, v_flat, &br.v[layer]);
+        let mut out = vec![0.0f32; n * d];
+        super::attn::fused_attn(
+            q_flat,
+            q_row0,
+            n,
+            k_flat,
+            v_flat,
+            heads,
+            dh,
+            br.cap,
+            n_kv,
+            n_kv - n,
+            scale as f32,
+            &mut out,
+        );
+        let t = Tensor::from_slice(&out, (n, d), device)?;
+        return Ok(t);
+    }
+    let q = q_r
+        .narrow(0, q_row0, n)?
+        .permute((1, 0, 2))?
+        .contiguous()?;
+    attend_one(br, layer, &q, mask, n_kv, scale, bb, device)
+}
+
+pub fn stages_reset() {
+    use std::sync::atomic::Ordering::Relaxed;
+    ST_GEMV_NS.store(0, Relaxed);
+    ST_ATTN_NS.store(0, Relaxed);
+    ST_OTHER_NS.store(0, Relaxed);
+    ST_CALLS.store(0, Relaxed);
+}
+
+pub fn stages_print(tag: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g = ST_GEMV_NS.load(Relaxed) as f64 / 1e6;
+    let a = ST_ATTN_NS.load(Relaxed) as f64 / 1e6;
+    let o = ST_OTHER_NS.load(Relaxed) as f64 / 1e6;
+    let n = ST_CALLS.load(Relaxed).max(1);
+    eprintln!(
+        "neutts_mini stages [{tag}]: gemv {g:.1} ms, attn {a:.1} ms, other {o:.1} ms ({n} calls)"
+    );
+}
+
 /// One KV-cached branch of the backbone (the reference's `minitts::Branch`).
 ///
 /// K and V are stored position-major as `[cap, heads, dh]`; new columns are
@@ -938,6 +1041,10 @@ pub fn forward_pair(
     let heads = bb.hp.heads;
     let dh = d / heads;
     let scale = 1.0f64 / (dh as f64).sqrt();
+    let prof = STAGES_PROF.get_or_init(|| std::env::var_os("CRANE_NEUTTS_PROF").is_some());
+    let t_all = std::time::Instant::now();
+    let mut g_ns: u128 = 0;
+    let mut a_ns: u128 = 0;
 
     c.ensure(c.n_past + m_c)?;
     let (x_c, pos_c, mask_c, n_kv_c) = build_input(bb, c, ids_c, frames_c)?;
@@ -986,7 +1093,11 @@ pub fn forward_pair(
             None => x_c.clone(),
         };
         let h = crate::ops::float_math::layer_norm::forward(&b.ln1, &xs)?; // [m, d]
+        let tq = std::time::Instant::now();
         let qkv = b.qkv.forward(&h)?; // [m, 3d]
+        if *prof {
+            g_ns += tq.elapsed().as_nanos();
+        }
         let q_all = qkv.narrow(1, 0, d)?.reshape((m, heads, dh))?;
         let k_all = qkv.narrow(1, d, d)?.reshape((m, heads, dh))?;
         let v_all = qkv.narrow(1, 2 * d, d)?.reshape((m, heads, dh))?;
@@ -1002,27 +1113,34 @@ pub fn forward_pair(
         let v_r = v_all.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
 
         // Per-branch KV scatter + attention (separate caches/masks).
+        let ta = std::time::Instant::now();
         let a_c = {
-            let q = q_r.narrow(0, 0, m_c)?.permute((1, 0, 2))?.contiguous()?; // [H, m_c, dh]
             let k = k_r.narrow(0, 0, m_c)?;
             let vv = v_r.narrow(0, 0, m_c)?;
             scatter_kv(c, l, &k, &vv, m_c, device)?;
-            attend_one(c, l, &q, &mask_c, n_kv_c, scale, bb, device)?
+            branch_attn(device, &q_r, 0, m_c, c, l, n_kv_c, scale, &mask_c, bb, heads, dh, d)?
         };
         let a = match (&x_v, &pos_v, &mask_v) {
-            (Some(_), Some(pv), Some(mv)) => {
-                let q = q_r.narrow(0, m_c, m_v)?.permute((1, 0, 2))?.contiguous()?;
+            (Some(_), Some(_pv), Some(mv)) => {
                 let k = k_r.narrow(0, m_c, m_v)?;
                 let vv = v_r.narrow(0, m_c, m_v)?;
                 let vb = v.as_ref().unwrap();
                 scatter_kv(vb, l, &k, &vv, m_v, device)?;
-                let a_v = attend_one(vb, l, &q, mv, n_kv_v, scale, bb, device)?;
+                let a_v =
+                    branch_attn(device, &q_r, m_c, m_v, vb, l, n_kv_v, scale, mv, bb, heads, dh, d)?;
                 Tensor::cat(&[&a_c, &a_v], 0)?
             }
             _ => a_c,
         }; // [m, d]
+        if *prof {
+            a_ns += ta.elapsed().as_nanos();
+        }
 
+        let to = std::time::Instant::now();
         let o = b.o.forward(&a)?;
+        if *prof {
+            g_ns += to.elapsed().as_nanos();
+        }
         x_c = x_c.broadcast_add(&o.narrow(0, 0, m_c)?)?;
         if let Some(xv) = &mut x_v {
             *xv = xv.broadcast_add(&o.narrow(0, m_c, m_v)?)?;
@@ -1033,8 +1151,17 @@ pub fn forward_pair(
             None => x_c.clone(),
         };
         let h2 = crate::ops::float_math::layer_norm::forward(&b.ln2, &xs2)?;
-        let f = gelu_fast(&b.w1.forward(&h2)?)?; // [m, ffn]
+        let tw = std::time::Instant::now();
+        let w1o = b.w1.forward(&h2)?;
+        if *prof {
+            g_ns += tw.elapsed().as_nanos();
+        }
+        let f = gelu_fast(&w1o)?; // [m, ffn]
+        let tw2 = std::time::Instant::now();
         let w2o = b.w2.forward(&f)?;
+        if *prof {
+            g_ns += tw2.elapsed().as_nanos();
+        }
         x_c = x_c.broadcast_add(&w2o.narrow(0, 0, m_c)?)?;
         if let Some(xv) = &mut x_v {
             *xv = xv.broadcast_add(&w2o.narrow(0, m_c, m_v)?)?;
@@ -1053,18 +1180,36 @@ pub fn forward_pair(
 
     let last_c = x_c.i(m_c - 1)?.unsqueeze(0)?;
     let ln = crate::ops::float_math::layer_norm::forward(&bb.ln, &last_c)?;
+    let tz = std::time::Instant::now();
     let z_c = ln.matmul(&bb.zproj.t()?)?;
+    if *prof {
+        g_ns += tz.elapsed().as_nanos();
+    }
     c.n_past += m_c;
     let z_v = match (&mut x_v, v) {
         (Some(xv), Some(mut vb)) => {
             let last = xv.i(m_v - 1)?.unsqueeze(0)?;
             let ln = crate::ops::float_math::layer_norm::forward(&bb.ln, &last)?;
+            let tz2 = std::time::Instant::now();
             let z = ln.matmul(&bb.zproj.t()?)?;
+            if *prof {
+                g_ns += tz2.elapsed().as_nanos();
+            }
             vb.n_past += m_v;
             Some(z)
         }
         _ => None,
     };
+    if *prof {
+        use std::sync::atomic::Ordering::Relaxed;
+        ST_GEMV_NS.fetch_add(g_ns as u64, Relaxed);
+        ST_ATTN_NS.fetch_add(a_ns as u64, Relaxed);
+        ST_OTHER_NS.fetch_add(
+            t_all.elapsed().as_nanos().saturating_sub(g_ns + a_ns) as u64,
+            Relaxed,
+        );
+        ST_CALLS.fetch_add(1, Relaxed);
+    }
     Ok((z_c, z_v))
 }
 

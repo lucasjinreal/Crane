@@ -72,6 +72,11 @@ pub mod mt19937;
 mod cukern;
 pub mod q8;
 mod q8avx;
+#[cfg(target_arch = "x86_64")]
+pub mod q8pool;
+#[cfg(target_arch = "x86_64")]
+pub mod attn;
+pub mod pool;
 pub mod tokenizer;
 pub mod voice;
 pub mod zh_g2p;

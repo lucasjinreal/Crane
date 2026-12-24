@@ -5,6 +5,7 @@ use std::time::Instant;
 use anyhow::Result;
 use crane_core::models::neutts_mini::{Backbone, Decoder, NeuTtsMini};
 use crane_core::candle_core::{DType, Device, Tensor};
+use crane_core::candle_core::quantized::k_quants::{self, BlockQ8_0, GgmlType};
 
 fn main() -> Result<()> {
     let dir = std::path::Path::new("checkpoints/neutts-mini-1");
@@ -23,6 +24,103 @@ fn main() -> Result<()> {
         std::hint::black_box(&y);
     }
     println!("matmul [1,512]x[512,1536] x100: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+
+    // 0b. raw k_quants q8_0 gemv/gemm: isolates candle's kernel + pool dispatch
+    // from the Q8Linear wrappers, at decode (m=1,2) and prefill (m~107) shapes.
+    {
+        let mut seed = 0x12345678u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as f32 / 9223372036854775.808 - 1.0
+        };
+        for &(m, k, n) in &[
+            (1usize, 512usize, 1536usize),
+            (2, 512, 1536),
+            (107, 512, 1536),
+            (107, 512, 2048),
+            (107, 2048, 512),
+        ] {
+            let kb = k / 32;
+            let mut blocks = vec![BlockQ8_0::zeros(); n * kb];
+            for c in 0..n {
+                let row: Vec<f32> = (0..k).map(|_| rnd()).collect();
+                <BlockQ8_0 as GgmlType>::from_float(&row, &mut blocks[c * kb..(c + 1) * kb]);
+            }
+            let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+            let mut dst = vec![0f32; m * n];
+            let iters = if m == 1 { 200 } else { 20 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                k_quants::matmul((m, k, n), &lhs, &blocks, &mut dst).unwrap();
+                std::hint::black_box(&dst);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("k_quants q8_0 [{m},{k}]x[{k},{n}] x{iters}: {us:.1} us/call");
+        }
+    }
+
+    // 0c. attention component costs at prefill (m~107, n_kv~107) and decode
+    // (m=2 stacked, n_kv~150) shapes: f32 bmm (contiguous + strided narrow
+    // view), the softmax op chain, AV, and scatter_set.
+    {
+        let softmax_last = |x: &Tensor| -> Result<Tensor> {
+            let max = x.max_keepdim(crane_core::candle_core::D::Minus1)?;
+            let e = x.broadcast_sub(&max)?.exp()?;
+            let sum = e.sum_keepdim(crane_core::candle_core::D::Minus1)?;
+            Ok(e.broadcast_div(&sum)?)
+        };
+        for &(h, m, dh, nkv, cap, iters) in &[
+            (8usize, 107usize, 64usize, 107usize, 512usize, 20usize),
+            (8, 2, 64, 150, 512, 200),
+            (8, 1, 64, 150, 512, 200),
+        ] {
+            let q = Tensor::randn(0f32, 1f32, (h, m, dh), &dev)?;
+            let kc = Tensor::randn(0f32, 1f32, (h, dh, nkv), &dev)?;
+            let kfull = Tensor::randn(0f32, 1f32, (h, dh, cap), &dev)?;
+            let kv = kfull.narrow(2, 0, nkv)?;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let s = q.matmul(&kc)?;
+                std::hint::black_box(&s);
+            }
+            println!(
+                "bmm QK contig [{h},{m},{dh}]x[{h},{dh},{nkv}] x{iters}: {:.1} us/call",
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            );
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let s = q.matmul(&kv)?;
+                std::hint::black_box(&s);
+            }
+            println!(
+                "bmm QK strided-view x{iters}: {:.1} us/call",
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            );
+            let s = q.matmul(&kc)?;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let sm = softmax_last(&s)?;
+                std::hint::black_box(&sm);
+            }
+            println!(
+                "softmax chain [{h},{m},{nkv}] x{iters}: {:.1} us/call",
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            );
+            let v = Tensor::randn(0f32, 1f32, (h, nkv, dh), &dev)?;
+            let p = softmax_last(&s)?;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let o = p.matmul(&v)?;
+                std::hint::black_box(&o);
+            }
+            println!(
+                "bmm AV [{h},{m},{nkv}]x[{h},{nkv},{dh}] x{iters}: {:.1} us/call",
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            );
+        }
+    }
 
     // 2. one Branch::forward step
     let mut br = crane_core::models::neutts_mini::backbone::Branch::new(&dev, 512, 8, 512, bb.schedule.len())?;
@@ -135,5 +233,34 @@ fn main() -> Result<()> {
 
     let _ = DType::F32;
     let _ = vcache;
+    poolbench::run();
     Ok(())
+}
+// appended by dev session: pool + fused-attn micro-benchmarks
+#[allow(dead_code)]
+mod poolbench {
+    use std::time::Instant;
+    use crane_core::models::neutts_mini::pool::{self, Job};
+
+    struct TrivJob;
+    impl Job for TrivJob {
+        fn run(&self, s: usize, e: usize) {
+            std::hint::black_box((s, e));
+        }
+    }
+
+    pub fn run() {
+        // dispatch overhead: 8 items / chunk 1 (decode attn shape)
+        for &(items, chunk, iters) in &[(8usize, 1usize, 2000usize), (384, 16, 500), (8, 8, 2000)] {
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                pool::pool().run(items, chunk, &TrivJob);
+            }
+            println!(
+                "pool dispatch items={items} chunk={chunk}: {:.2} us/call",
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            );
+        }
+        println!("pool threads: {}", pool::pool().threads());
+    }
 }

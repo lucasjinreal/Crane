@@ -192,8 +192,23 @@ impl Module for Q8Linear {
                 let serial = *GEMV_SERIAL.get_or_init(|| {
                     std::env::var_os("CRANE_NEUTTS_GEMV_SERIAL").is_some()
                 });
+                // A/B: CRANE_NEUTTS_GEMV_POOL=1 routes through the spin-pool
+                // driver (bit-identical, cheaper dispatch, single thread
+                // system with the fused attention).
+                static GEMV_POOL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let pool_on = *GEMV_POOL.get_or_init(|| {
+                    std::env::var("CRANE_NEUTTS_GEMV_POOL")
+                        .map(|v| v != "0")
+                        .unwrap_or(false)
+                });
+                #[cfg(target_arch = "x86_64")]
+                let pool_ok = pool_on && *k % 32 == 0 && *n % 4 == 0;
+                #[cfg(not(target_arch = "x86_64"))]
+                let pool_ok = false;
                 if m == 1 && serial {
                     packed_gemv_serial(blocks.as_slice(), *n, *k, &x, &mut dst);
+                } else if pool_ok {
+                    super::q8pool::matmul_packed(m, *k, *n, &x, blocks.as_slice(), &mut dst);
                 } else {
                     k_quants::matmul((m, *k, *n), &x, blocks.as_slice(), &mut dst)?;
                 }
