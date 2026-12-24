@@ -71,6 +71,7 @@ pub mod mt19937;
 #[cfg(feature = "cuda")]
 mod cukern;
 pub mod q8;
+mod q8avx;
 pub mod tokenizer;
 pub mod voice;
 pub mod zh_g2p;

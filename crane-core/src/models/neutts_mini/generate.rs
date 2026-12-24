@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 use candle_core::Tensor;
 
 use super::backbone::{
-    Branch, EOS, FRAME, FRAME_IN, BOS_IN, START0, END0, DUR0, NE, F, RES,
+    forward_pair, Branch, EOS, FRAME, FRAME_IN, BOS_IN, START0, END0, DUR0, NE, F, RES,
 };
 use super::grammar::{Grammar, Phase, draw};
 use super::mt19937::Draws;
@@ -365,7 +365,14 @@ impl Generator {
         let mut rs = voice.stream.clone();
         let rx = bb.x_of_y(&voice.y, voice.frames)?;
         let timed = rs.iter().any(|&c| c >= 0);
-        let use_v = st.voice != 0.0;
+        // Debug timing probe: CRANE_NEUTTS_VOICE0=1 drops the voice branch
+        // entirely (changes numerics — never use for real output).
+        let voice_w = if std::env::var_os("CRANE_NEUTTS_VOICE0").is_some() {
+            0.0
+        } else {
+            st.voice
+        };
+        let use_v = voice_w != 0.0;
 
         // heads: prefix + text + BOS
         let mut head_c: Vec<Elem> = Vec::with_capacity(pr.prefix.len() + pr.text.len() + 1);
@@ -410,8 +417,22 @@ impl Generator {
 
         let dump_pre1 = std::env::var_os("CRANE_NEUTTS_DUMP").is_some();
         let (ids, frames) = build_seg(&ec, x_dim);
+        let (vids, vframes) = build_seg(&head_v, x_dim);
         let t_prof = std::time::Instant::now();
-        let mut zc = c_branch.forward(bb, &ids, &frames)?;
+        // c- and v-branch prefill share one stacked pass over the weights.
+        let (z_first, z_v_first) = match v_branch.as_mut() {
+            Some(v) => forward_pair(
+                bb,
+                &mut c_branch,
+                Some(v),
+                &ids,
+                &frames,
+                Some(&vids),
+                Some(&vframes),
+            )?,
+            None => (c_branch.forward(bb, &ids, &frames)?, None),
+        };
+        let mut zc = z_first;
         if dump_pre1 {
             let zv0 = zc.flatten_all()?.to_vec1::<f32>()?;
             eprint!("DUMP rs SNAP zc_first:");
@@ -420,12 +441,7 @@ impl Generator {
             }
             eprintln!();
         }
-        let mut zv = if let Some(v) = v_branch.as_mut() {
-            let (vids, vframes) = build_seg(&head_v, x_dim);
-            v.forward(bb, &vids, &vframes)?
-        } else {
-            zc.clone()
-        };
+        let mut zv = z_v_first.unwrap_or_else(|| zc.clone());
 
         if dump_pre1 {
             eprint!("DUMP rs prefill1 zc:");
@@ -447,7 +463,7 @@ impl Generator {
 
         if let Some(e) = e {
             // ---- reference-gap: skip the voice's trailing silence ----
-            let zg = guide(&zc, &zv, st.voice)?;
+            let zg = guide(&zc, &zv, voice_w)?;
             let lg_t = bb.event_logits(&zg)?;
             let lg = lg_t.flatten_all()?.to_vec1::<f32>()?;
             let nd = DUR_MAX_LEN;
@@ -574,7 +590,7 @@ impl Generator {
         }
 
         loop {
-            let zg = guide(&zc, &zv, st.voice)?;
+            let zg = guide(&zc, &zv, voice_w)?;
             draws.eps(&mut eps);
             for i in 0..x_dim {
                 x0[i] = eps[i] * sq;
@@ -693,9 +709,26 @@ impl Generator {
 
             let (ids, frames) = build_seg(&els, x_dim);
             let tb = std::time::Instant::now();
-            zc = c_branch.forward(bb, &ids, &frames)?;
-            if let Some(v) = v_branch.as_mut() {
-                zv = v.forward(bb, &ids, &frames)?;
+            // Both branches advance through one stacked weight pass.
+            match v_branch.as_mut() {
+                Some(v) => {
+                    let (z1, z2) = forward_pair(
+                        bb,
+                        &mut c_branch,
+                        Some(v),
+                        &ids,
+                        &frames,
+                        Some(&ids),
+                        Some(&frames),
+                    )?;
+                    zc = z1;
+                    if let Some(z) = z2 {
+                        zv = z;
+                    }
+                }
+                None => {
+                    zc = c_branch.forward(bb, &ids, &frames)?;
+                }
             }
             step_ms += tb.elapsed().as_secs_f64() * 1e3;
             n_steps += 1;

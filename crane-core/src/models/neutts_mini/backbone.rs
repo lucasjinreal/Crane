@@ -905,3 +905,270 @@ impl Branch {
         Ok(z)
     }
 }
+
+/// Run one segment through the whole schedule on TWO branches at once (the
+/// c-branch and the voice branch), returning both readouts.
+///
+/// The two branches share every weight but keep separate KV caches, so the
+/// linear layers run on the stacked activations `[m_c + m_v, ·]` — one pass
+/// over the weights instead of two. The decode step is weight-traffic bound
+/// (~35 MB/step/branch), so this halves gemv traffic and halves the number
+/// of pool-dispatched matmuls (measured: dropping the v branch entirely cut
+/// steps 3.26 → 1.48 ms). Per-row ops (ln/gelu/rope/matvec) are row-wise, so
+/// stacking changes nothing numerically on CPU — the q8_0 dot products are
+/// per-(row, column) and stream-level alignment is preserved (verified).
+///
+/// `ids_v`/`frames_v` are `Some` when the voice branch runs; the two
+/// segments may have different lengths (prefill: c = head+voice, v = head).
+pub fn forward_pair(
+    bb: &Backbone,
+    c: &mut Branch,
+    mut v: Option<&mut Branch>,
+    ids_c: &[i32],
+    frames_c: &[f32],
+    ids_v: Option<&[i32]>,
+    frames_v: Option<&[f32]>,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let m_c = ids_c.len();
+    if m_c == 0 {
+        bail!("empty segment");
+    }
+    let device = &bb.device;
+    let d = bb.hp.d;
+    let heads = bb.hp.heads;
+    let dh = d / heads;
+    let scale = 1.0f64 / (dh as f64).sqrt();
+
+    c.ensure(c.n_past + m_c)?;
+    let (x_c, pos_c, mask_c, n_kv_c) = build_input(bb, c, ids_c, frames_c)?;
+    let (x_v, pos_v, mask_v, n_kv_v, m_v) = match (ids_v, frames_v) {
+        (Some(iv), Some(fv)) => {
+            let vb: &mut Branch = v.as_mut().expect("voice ids without voice branch");
+            let m_v = iv.len();
+            vb.ensure(vb.n_past + m_v)?;
+            let (x, p, m, nkv) = build_input(bb, vb, iv, fv)?;
+            (Some(x), Some(p), Some(m), nkv, m_v)
+        }
+        _ => (None, None, None, 0, 0),
+    };
+    let m = m_c + m_v;
+
+    let apps = &bb.schedule;
+    let na = apps.len();
+    let mut x_c = x_c;
+    let mut x_v = x_v;
+    let mut x0_c: Option<Tensor> = None;
+    let mut u_c: Option<Tensor> = None;
+    let mut x0_v: Option<Tensor> = None;
+    let mut u_v: Option<Tensor> = None;
+
+    for (l, app) in apps.iter().enumerate() {
+        let p = app.pass;
+        if p >= 0 && (l == 0 || apps[l - 1].pass != p) {
+            x0_c = Some(x_c.clone());
+            if let Some(le) = &bb.loop_emb {
+                x_c = x_c.broadcast_add(&le.i(p as usize)?)?;
+            }
+            u_c = Some(x_c.clone());
+            if let Some(xv) = &mut x_v {
+                x0_v = Some(xv.clone());
+                if let Some(le) = &bb.loop_emb {
+                    *xv = xv.broadcast_add(&le.i(p as usize)?)?;
+                }
+                u_v = Some(xv.clone());
+            }
+        }
+        let b = &bb.blocks[app.block];
+
+        // Stacked activations: [m, ·] — one weight pass for both branches.
+        let xs = match &x_v {
+            Some(xv) => Tensor::cat(&[&x_c, xv], 0)?,
+            None => x_c.clone(),
+        };
+        let h = crate::ops::float_math::layer_norm::forward(&b.ln1, &xs)?; // [m, d]
+        let qkv = b.qkv.forward(&h)?; // [m, 3d]
+        let q_all = qkv.narrow(1, 0, d)?.reshape((m, heads, dh))?;
+        let k_all = qkv.narrow(1, d, d)?.reshape((m, heads, dh))?;
+        let v_all = qkv.narrow(1, 2 * d, d)?.reshape((m, heads, dh))?;
+        // RoPE over the stacked rows (per-row positions; row-wise op).
+        let pos_all = match &pos_v {
+            Some(pv) => Tensor::cat(&[&pos_c, pv], 0)?,
+            None => pos_c.clone(),
+        };
+        let q_r = bb.rope(&q_all, &pos_all)?; // [m, H, dh]
+        let k_r = bb.rope(&k_all, &pos_all)?;
+        // The reference stores the KV cache as f16 for quantized models.
+        let k_r = k_r.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+        let v_r = v_all.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+
+        // Per-branch KV scatter + attention (separate caches/masks).
+        let a_c = {
+            let q = q_r.narrow(0, 0, m_c)?.permute((1, 0, 2))?.contiguous()?; // [H, m_c, dh]
+            let k = k_r.narrow(0, 0, m_c)?;
+            let vv = v_r.narrow(0, 0, m_c)?;
+            scatter_kv(c, l, &k, &vv, m_c, device)?;
+            attend_one(c, l, &q, &mask_c, n_kv_c, scale, bb, device)?
+        };
+        let a = match (&x_v, &pos_v, &mask_v) {
+            (Some(_), Some(pv), Some(mv)) => {
+                let q = q_r.narrow(0, m_c, m_v)?.permute((1, 0, 2))?.contiguous()?;
+                let k = k_r.narrow(0, m_c, m_v)?;
+                let vv = v_r.narrow(0, m_c, m_v)?;
+                let vb = v.as_ref().unwrap();
+                scatter_kv(vb, l, &k, &vv, m_v, device)?;
+                let a_v = attend_one(vb, l, &q, mv, n_kv_v, scale, bb, device)?;
+                Tensor::cat(&[&a_c, &a_v], 0)?
+            }
+            _ => a_c,
+        }; // [m, d]
+
+        let o = b.o.forward(&a)?;
+        x_c = x_c.broadcast_add(&o.narrow(0, 0, m_c)?)?;
+        if let Some(xv) = &mut x_v {
+            *xv = xv.broadcast_add(&o.narrow(0, m_c, m_v)?)?;
+        }
+
+        let xs2 = match &x_v {
+            Some(xv) => Tensor::cat(&[&x_c, xv], 0)?,
+            None => x_c.clone(),
+        };
+        let h2 = crate::ops::float_math::layer_norm::forward(&b.ln2, &xs2)?;
+        let f = gelu_fast(&b.w1.forward(&h2)?)?; // [m, ffn]
+        let w2o = b.w2.forward(&f)?;
+        x_c = x_c.broadcast_add(&w2o.narrow(0, 0, m_c)?)?;
+        if let Some(xv) = &mut x_v {
+            *xv = xv.broadcast_add(&w2o.narrow(0, m_c, m_v)?)?;
+        }
+
+        if p >= 0 && (l + 1 == na || apps[l + 1].pass != p) {
+            let gate = bb.loop_gate[p as usize];
+            let x0 = x0_c.take().unwrap();
+            let u = u_c.take().unwrap();
+            x_c = x0.broadcast_add(&((x_c.broadcast_sub(&u)?) * (gate as f64))?)?;
+            if let (Some(xv), Some(x0v), Some(uv)) = (&mut x_v, x0_v.take(), u_v.take()) {
+                *xv = x0v.broadcast_add(&((xv.broadcast_sub(&uv)?) * (gate as f64))?)?;
+            }
+        }
+    }
+
+    let last_c = x_c.i(m_c - 1)?.unsqueeze(0)?;
+    let ln = crate::ops::float_math::layer_norm::forward(&bb.ln, &last_c)?;
+    let z_c = ln.matmul(&bb.zproj.t()?)?;
+    c.n_past += m_c;
+    let z_v = match (&mut x_v, v) {
+        (Some(xv), Some(mut vb)) => {
+            let last = xv.i(m_v - 1)?.unsqueeze(0)?;
+            let ln = crate::ops::float_math::layer_norm::forward(&bb.ln, &last)?;
+            let z = ln.matmul(&bb.zproj.t()?)?;
+            vb.n_past += m_v;
+            Some(z)
+        }
+        _ => None,
+    };
+    Ok((z_c, z_v))
+}
+
+/// `x = emb[ids] + inp·f16(frames) + badd`, plus the position and causal-mask
+/// tensors for one segment on one branch. Shared by [`Branch::forward`] and
+/// [`forward_pair`].
+fn build_input(
+    bb: &Backbone,
+    br: &Branch,
+    ids: &[i32],
+    frames: &[f32],
+) -> Result<(Tensor, Tensor, Tensor, usize)> {
+    let n = ids.len();
+    let device = &bb.device;
+    let d = bb.hp.d;
+    let ids_u: Vec<u32> = ids.iter().map(|&id| if id >= 0 { id as u32 } else { 0 }).collect();
+    let ids_t = Tensor::from_vec(ids_u, (n,), device)?;
+    let mut x = bb.emb.index_select(&ids_t, 0)?; // [n, d]
+    let xin = Tensor::from_slice(frames, (n, bb.hp.xdim), device)?;
+    // The reference rounds frame inputs through f16 on append.
+    let xin = xin.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+    x = x.broadcast_add(&xin.matmul(&bb.inp.t()?)?)?;
+    let mut badd = vec![0f32; n * d];
+    for (i, &id) in ids.iter().enumerate() {
+        if id == BOS_IN {
+            badd[i * d..(i + 1) * d].copy_from_slice(&bb.bos_host);
+        }
+    }
+    let badd = Tensor::from_slice(&badd, (n, d), device)?;
+    x = x.broadcast_add(&badd)?;
+
+    let pos: Vec<u32> = (0..n).map(|i| (br.n_past + i) as u32).collect();
+    let pos_t = Tensor::from_vec(pos, (n,), device)?;
+
+    let n_kv = br.n_past + n;
+    let mut maskv = vec![f32::NEG_INFINITY; n * n_kv];
+    for i in 0..n {
+        for j in 0..=br.n_past + i {
+            maskv[i * n_kv + j] = 0.0;
+        }
+    }
+    let mask = Tensor::from_slice(&maskv, (n, n_kv), device)?.unsqueeze(0)?; // [1, n, n_kv]
+    Ok((x, pos_t, mask, n_kv))
+}
+
+/// Write one segment's K/V columns into a branch's caches (f16-rounded
+/// values), ggml's kv_store equivalent. `scatter_set` mutates the storage
+/// in place, so an immutable branch borrow suffices.
+fn scatter_kv(br: &Branch, l: usize, k: &Tensor, v: &Tensor, n: usize, device: &Device) -> Result<()> {
+    let heads = k.dim(1)?;
+    let dh = k.dim(2)?;
+    let k_t = k.permute((1, 2, 0))?.contiguous()?; // [H, dh, n]
+    let v_t = v.permute((1, 0, 2))?.contiguous()?; // [H, n, dh]
+    let mut idxk = vec![0u32; heads * dh * n];
+    for i in 0..n {
+        for j in 0..heads * dh {
+            idxk[j * n + i] = (br.n_past + i) as u32;
+        }
+    }
+    let idxk = Tensor::from_vec(idxk, (heads, dh, n), device)?;
+    br.k[l].scatter_set(&idxk, &k_t, 2)?;
+    let idxv2 = Tensor::from_vec({
+        // (heads, n, dh) layout: element (h, i, d) lives at flat
+        // h*n*dh + i*dh + d and must carry target position n_past+i.
+        let mut v = vec![0u32; heads * n * dh];
+        for h in 0..heads {
+            for i in 0..n {
+                let p = (br.n_past + i) as u32;
+                for d in 0..dh {
+                    v[h * n * dh + i * dh + d] = p;
+                }
+            }
+        }
+        v
+    }, (heads, n, dh), device)?;
+    br.v[l].scatter_set(&idxv2, &v_t, 1)?;
+    Ok(())
+}
+
+/// One branch's attention over its own KV cache: `q [H, n, dh]` against the
+/// `n_kv` valid cache columns, causal `mask [1, n, n_kv]`.
+fn attend_one(
+    br: &Branch,
+    l: usize,
+    q: &Tensor,
+    mask: &Tensor,
+    n_kv: usize,
+    scale: f64,
+    bb: &Backbone,
+    device: &Device,
+) -> Result<Tensor> {
+    let n = q.dim(1)?;
+    let k_cache = br.k[l].narrow(2, 0, n_kv)?; // [H, dh, n_kv] view
+    let v_cache = br.v[l].narrow(1, 0, n_kv)?; // [H, n_kv, dh] view
+    // candle's matmul on non-CPU devices requires contiguous operands; the
+    // narrowed views are strided. CPU handles strides natively.
+    let (k_cache, v_cache) = if matches!(device, Device::Cpu) {
+        (k_cache, v_cache)
+    } else {
+        (k_cache.contiguous()?, v_cache.contiguous()?)
+    };
+    let scores = (q.matmul(&k_cache)? * scale)?;
+    let scores = scores.broadcast_add(mask)?;
+    let pr = softmax_last(&scores)?;
+    let d = bb.hp.d;
+    Ok(pr.matmul(&v_cache)?.permute((1, 0, 2))?.contiguous()?.reshape((n, d))?)
+}

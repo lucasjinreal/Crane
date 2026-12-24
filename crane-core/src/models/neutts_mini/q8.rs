@@ -26,9 +26,10 @@
 //!     trip before the f32 matmul. Differs from ggml only in summation order
 //!     (~1e-7 relative).
 
-use candle_core::quantized::k_quants::{self, BlockQ8_0};
+use candle_core::quantized::k_quants::{self, BlockQ8_0, GgmlType};
 use candle_core::quantized::QTensor;
 use candle_core::{D, DType, Device, Module, Result, Tensor};
+
 
 #[cfg(feature = "cuda")]
 use super::cukern::q8_roundtrip as q8_roundtrip_cuda;
@@ -89,6 +90,50 @@ pub struct Q8Linear {
     backend: Q8Backend,
 }
 
+/// Serial ggml-scheme q8_0 gemv for `m == 1`: quantize the activation row
+/// once (candle's port of `quantize_row_q8_0`), then walk the output columns
+/// in quads with the same `BlockQ8_0::vec_dot_4` kernel `k_quants::matmul`
+/// uses — same kernels, same per-column block order ⇒ bit-identical results,
+/// so engine alignment is preserved.
+///
+/// Strictly single-threaded on purpose: measured on the 14700KF host, thread
+/// sync costs more than it saves at this size (31 µs serial vs 44 µs at 6
+/// threads vs 59 µs at 8) — the gemv is latency-bound, not compute-bound.
+fn packed_gemv_serial(blocks: &[BlockQ8_0], n: usize, k: usize, x: &[f32], dst: &mut [f32]) {
+    let kb = k / 32;
+    let zero = || unsafe { std::mem::MaybeUninit::<BlockQ8_0>::zeroed().assume_init() };
+    let mut lq: Vec<BlockQ8_0> = Vec::with_capacity(kb);
+    for _ in 0..kb {
+        lq.push(zero());
+    }
+    BlockQ8_0::from_float(x, &mut lq);
+    let mut c = 0;
+    while c + 4 <= n {
+        // 4-column interleaved AVX2 kernel (q8avx.rs): four independent
+        // accumulator chains hide the block-chain latency; bit-identical to
+        // four sequential candle vec_dot calls (unit-tested).
+        let (d0, d1, d2, d3) = super::q8avx::q8_dot4(
+            &lq,
+            [
+                &blocks[c * kb..(c + 1) * kb],
+                &blocks[(c + 1) * kb..(c + 2) * kb],
+                &blocks[(c + 2) * kb..(c + 3) * kb],
+                &blocks[(c + 3) * kb..(c + 4) * kb],
+            ],
+            kb,
+        );
+        dst[c] = d0;
+        dst[c + 1] = d1;
+        dst[c + 2] = d2;
+        dst[c + 3] = d3;
+        c += 4;
+    }
+    while c < n {
+        dst[c] = BlockQ8_0::vec_dot(k, &lq, &blocks[c * kb..(c + 1) * kb]);
+        c += 1;
+    }
+}
+
 impl Q8Linear {
     /// Build from a GGUF q8_0 tensor. CPU keeps the packed blocks (ggml's own
     /// dot-product scheme via `k_quants`); other devices dequantize to f32
@@ -140,7 +185,18 @@ impl Module for Q8Linear {
                 }
                 let x = xs.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
                 let mut dst = vec![0f32; m * n];
-                k_quants::matmul((m, *k, *n), &x, blocks.as_slice(), &mut dst)?;
+                // A/B: CRANE_NEUTTS_GEMV_SERIAL=1 routes decode gemvs
+                // (m == 1) through the serial 4-way-interleaved AVX2 kernel
+                // instead of k_quants' pool dispatch.
+                static GEMV_SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let serial = *GEMV_SERIAL.get_or_init(|| {
+                    std::env::var_os("CRANE_NEUTTS_GEMV_SERIAL").is_some()
+                });
+                if m == 1 && serial {
+                    packed_gemv_serial(blocks.as_slice(), *n, *k, &x, &mut dst);
+                } else {
+                    k_quants::matmul((m, *k, *n), &x, blocks.as_slice(), &mut dst)?;
+                }
                 Ok(Tensor::from_vec(dst, (m, *n), &Device::Cpu)?)
             }
             Q8Backend::Dense { w } => {
@@ -173,6 +229,33 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn packed_gemv_serial_matches_k_quants() {
+        use candle_core::quantized::k_quants::matmul as kq_matmul;
+        let zero = unsafe { std::mem::MaybeUninit::<BlockQ8_0>::zeroed().assume_init() };
+        let mut seed: u32 = 777;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / 8388608.0 - 1.0
+        };
+        for &(k, n) in &[(512usize, 1536usize), (512, 512), (2048, 512), (512, 1534)] {
+            let kb = k / 32;
+            let x: Vec<f32> = (0..k).map(|_| rnd() * 2.0).collect();
+            let mut blocks: Vec<BlockQ8_0> = vec![zero.clone(); n * kb];
+            for r in 0..n {
+                let row: Vec<f32> = (0..k).map(|_| rnd() * 2.0).collect();
+                BlockQ8_0::from_float(&row, &mut blocks[r * kb..(r + 1) * kb]);
+            }
+            let mut want = vec![0f32; n];
+            kq_matmul((1, k, n), &x, blocks.as_slice(), &mut want).unwrap();
+            let mut got = vec![0f32; n];
+            packed_gemv_serial(&blocks, n, k, &x, &mut got);
+            for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(g, w, "k={k} n={n}: mismatch at {i}: {g} vs {w}");
+            }
+        }
     }
 
     #[test]
