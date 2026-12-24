@@ -57,6 +57,14 @@ struct Args {
     #[clap(long, default_value = "auto")]
     device: String,
 
+    /// Rayon worker threads for CPU inference. Default: min(available cores, 6).
+    /// This model is tiny — its per-step ops are small, and rayon's per-op
+    /// parallel coordination overhead makes a high thread count counterproductive
+    /// (measured on a 28-thread host: all cores RTF 0.53, 3-6 threads RTF 0.17).
+    /// An already-set RAYON_NUM_THREADS is respected when this is absent.
+    #[clap(long)]
+    threads: Option<usize>,
+
     /// Stream audio chunks to stdout as they're decoded (logs progress).
     #[clap(long)]
     stream: bool,
@@ -95,8 +103,28 @@ fn pick_device(kind: &str) -> Result<crane_core::candle_core::Device> {
     }
 }
 
+/// Cap rayon's worker threads before the global pool initializes. See the
+/// `--threads` flag doc for why a high thread count hurts this small model.
+fn init_threads(override_threads: Option<usize>) {
+    let n = match override_threads {
+        Some(n) if n > 0 => n,
+        _ => match std::env::var("RAYON_NUM_THREADS") {
+            Ok(_) => return, // the user already chose; leave it alone
+            Err(_) => {
+                let cores = std::thread::available_parallelism()
+                    .map(|c| c.get())
+                    .unwrap_or(1);
+                cores.min(6).max(1)
+            }
+        },
+    };
+    // Safe: called at the top of main, before any rayon worker thread exists.
+    unsafe { std::env::set_var("RAYON_NUM_THREADS", n.to_string()) };
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    init_threads(args.threads);
     let device = pick_device(&args.device)?;
     println!("Loading NeuTTS Mini 1 from {} on {device:?}", args.model_path);
     let t0 = Instant::now();
