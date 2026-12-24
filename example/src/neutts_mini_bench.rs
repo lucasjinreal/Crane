@@ -65,6 +65,20 @@ fn main() -> Result<()> {
             }
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             println!("k_quants q8_0 [{m},{k}]x[{k},{n}] x{iters}: {us:.1} us/call");
+            // q8pool (VNNI kernel + candle barrier pool) on the same data.
+            if m > 2 {
+                use crane_core::models::neutts_mini::q8pool::matmul_packed_into;
+                let mut dst2 = vec![0f32; m * n];
+                let mut scratch = Vec::new();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    matmul_packed_into(m, k, n, &lhs, &blocks, &mut dst2, &mut scratch);
+                    std::hint::black_box(&dst2);
+                }
+                let us2 = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                assert_eq!(dst, dst2, "q8pool vs k_quants mismatch [{m},{k},{n}]");
+                println!("q8pool  q8_0 [{m},{k}]x[{k},{n}] x{iters}: {us2:.1} us/call");
+            }
         }
     }
 

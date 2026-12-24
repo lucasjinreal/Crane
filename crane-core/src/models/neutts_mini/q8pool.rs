@@ -141,7 +141,10 @@ pub fn matmul_packed_into(
     };
     // candle's persistent barrier pool (per-worker slot spin/park dispatch —
     // measured faster than the hand-rolled spin pool: the same pool
-    // `k_quants` uses, so the comparison isolates the kernel).
+    // `k_quants` uses, so the comparison isolates the kernel). Dynamic
+    // stealing beats a static thread→slice split on this host: with mixed
+    // P/E cores and background load, a static split's barrier waits for the
+    // slowest thread (bench: m=2 27.1 µs static vs 18.3 µs dynamic).
     candle_core::utils::barrier_pool().execute_chunked(quads, |range| job.run(range.start, range.end));
 }
 
