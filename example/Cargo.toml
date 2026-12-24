@@ -141,3 +141,11 @@ accelerate = ["crane/accelerate", "crane-core/accelerate"]
 cuda = ["crane/cuda", "crane-core/cuda"]
 rocm = ["crane/rocm", "crane-core/rocm"]
 sycl = ["crane/sycl", "crane-core/sycl"]
+
+[[bin]]
+name = "neutts_mini_tts"
+path = "src/neutts_mini_tts.rs"
+
+[[bin]]
+name = "neutts_mini_bench"
+path = "src/neutts_mini_bench.rs"

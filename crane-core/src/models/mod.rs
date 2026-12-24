@@ -38,6 +38,7 @@ pub mod kugelaudio;
 pub mod minicpm5;
 pub mod minicpm_v;
 pub mod minicpmo;
+pub mod neutts_mini;
 pub mod voxcpm2;
 pub mod voxtral_tts;
 

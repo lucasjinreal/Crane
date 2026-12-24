@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: MIT
+#![allow(dead_code)]
+
+//! The NeuTTS Mini backbone (`minitts` GGUF architecture): a transformer with
+//! a looped layer schedule, RoPE, and a final `zproj` readout, plus the
+//! per-branch KV cache (`minitts::Branch`).
+//!
+//! Reproduced from `vendor/neutts/runtime/src/runtime/models/minitts/minitts.cpp`
+//! (`minitts::Model`, `minitts::Branch::append/build`).
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use candle_core::{D, DType, Device, IndexOp, Tensor};
+
+use super::flow::FlowHead;
+use super::tokenizer::{Bpe, Spm};
+use candle_core::quantized::gguf_file;
+
+/// Event vocabulary size: FRAME, EOS, START0..3, END0..3, DUR0..100.
+pub const NE: usize = 111;
+pub const FRAME: i32 = 0;
+pub const EOS: i32 = 1;
+pub const START0: i32 = 2;
+pub const END0: i32 = 6;
+pub const DUR0: i32 = 10;
+pub const DUR_MAX: i32 = 100;
+/// Seconds per frame and per sub-slot of the grammar.
+pub const F: f64 = 0.08;
+pub const RES: f64 = 0.02;
+
+/// Element markers inside a segment's id list.
+pub const FRAME_IN: i32 = -1;
+pub const BOS_IN: i32 = -2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct BlockApp {
+    pub block: usize,
+    /// Loop pass id; -1 = outside the looped range.
+    pub pass: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HParams {
+    pub tok_vocab: usize,
+    pub xdim: usize,
+    pub d: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub ffn: usize,
+    pub head_depth: usize,
+    pub head_width: usize,
+    pub z_dim: usize,
+    pub table: usize,
+    pub lang0: i32,
+    pub text_unit: i32,
+    pub timestamps: i32,
+    pub ev0: i32,
+    pub n_ipa: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub steps: usize,
+    pub temp: f64,
+    pub text: f64,
+    pub voice: f64,
+    pub ref_gap: bool,
+    pub dur_floor: i32,
+    pub event_temp: f64,
+    pub max_frames_cap: usize,
+    pub r50: Vec<f64>,
+}
+
+#[derive(Clone)]
+pub struct Block {
+    pub ln1_w: Tensor,
+    pub ln1_b: Tensor,
+    pub qkv: Tensor, // [3d, d]
+    pub o: Tensor,   // [d, d]
+    pub ln2_w: Tensor,
+    pub ln2_b: Tensor,
+    pub w1: Tensor, // [ffn, d]
+    pub w2: Tensor, // [d, ffn]
+}
+
+fn meta_f64(md: &std::collections::HashMap<String, gguf_file::Value>, key: &str) -> Result<f64> {
+    match md.get(key) {
+        Some(gguf_file::Value::F64(v)) => Ok(*v),
+        Some(gguf_file::Value::F32(v)) => Ok(*v as f64),
+        _ => bail!("metadata {key}: expected f64"),
+    }
+}
+
+fn meta_bool(md: &std::collections::HashMap<String, gguf_file::Value>, key: &str) -> Result<bool> {
+    match md.get(key) {
+        Some(gguf_file::Value::Bool(b)) => Ok(*b),
+        Some(gguf_file::Value::U32(v)) => Ok(*v != 0),
+        _ => bail!("metadata {key}: expected bool"),
+    }
+}
+
+/// The loaded backbone: weights, hyper-parameters, tokenizers, RoPE tables.
+pub struct Backbone {
+    pub hp: HParams,
+    pub settings: Settings,
+    pub languages: Vec<String>,
+    pub device: Device,
+    pub frames_scale: f32,
+
+    pub emb: Tensor, // [table, d]
+    pub inp: Tensor, // [d, xdim]
+    pub bos: Tensor, // [d]
+    pub bos_host: Vec<f32>,
+    pub ln_w: Tensor,
+    pub ln_b: Tensor,
+    pub zproj: Tensor, // [z_dim, d]
+    pub ev_w: Tensor,  // [NE, z_dim]
+    pub ev_b: Tensor,  // [NE]
+    pub blocks: Vec<Block>,
+    pub schedule: Vec<BlockApp>,
+    pub loop_gate: Vec<f32>,
+    pub loop_emb: Option<Tensor>, // [n_gates, d]
+
+    pub post_tag: String,
+    pub post_a: Vec<f32>,
+    pub post_b: Vec<f32>,
+
+    pub fr_mean: Tensor,   // [512]
+    pub fr_down_t: Tensor, // [xdim, 512]
+    pub fr_up_t: Tensor,   // [512, xdim]
+
+    /// The denoiser / event head.
+    pub head: FlowHead,
+
+    // RoPE tables: [rope_n_pos, dh/2]
+    rope_cos: Tensor,
+    rope_sin: Tensor,
+    rope_n_pos: usize,
+
+    pub spm: Spm,
+    pub qwen: Bpe,
+}
+
+impl Backbone {
+    pub fn from_gguf(path: &Path, device: &Device) -> Result<Self> {
+        use crate::quantized::gguf_file::Gguf;
+        use crate::quantized::gguf_metadata::GgufMetadata;
+
+        let mmap = crate::quantized::gguf_file::mmap_gguf_file(path)
+            .with_context(|| format!("mmap {}", path.display()))?;
+        let mut cursor = std::io::Cursor::new(mmap.as_ref());
+        let ct = gguf_file::Content::read(&mut cursor).context("parse GGUF")?;
+        {
+            let md0 = GgufMetadata::new(&ct.metadata);
+            if md0.string("general.architecture")? != "minitts" {
+                bail!("{}: not a NeuTTS Mini backbone", path.display());
+            }
+        }
+        let has_loop_a = ct.metadata.contains_key("minitts.loop.a");
+        let has_loop_emb = ct.tensor_infos.contains_key("loop_emb");
+        let mut gg = Gguf::new(ct, cursor, device.clone(), DType::F32);
+        let metag = gg.metadata().clone();
+        let md = GgufMetadata::new(&metag);
+        let mut t = |name: &str| -> Result<Tensor> {
+            gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
+        };
+
+        let hp = HParams {
+            tok_vocab: md.usize("minitts.tok_vocab")? as _,
+            xdim: md.usize("minitts.xdim")? as _,
+            d: md.usize("minitts.d")? as _,
+            layers: md.usize("minitts.layers")? as _,
+            heads: md.usize("minitts.heads")? as _,
+            ffn: md.usize("minitts.ffn")? as _,
+            head_depth: md.usize("minitts.head_depth")? as _,
+            head_width: md.usize("minitts.head_width")? as _,
+            z_dim: md.usize("minitts.z_dim")? as _,
+            table: md.usize("minitts.table_size")? as _,
+            lang0: md.u32("minitts.ids.lang0")? as i32,
+            text_unit: md.u32("minitts.ids.text_unit")? as i32,
+            timestamps: md.u32("minitts.ids.timestamps")? as i32,
+            ev0: md.u32("minitts.ids.ev0")? as i32,
+            n_ipa: md.opt_u32("minitts.ids.n_ipa").map(|v| v as i32).unwrap_or(0),
+        };
+        if (hp.ev0 + NE as i32 + hp.n_ipa) as usize != hp.table {
+            bail!("unexpected table layout: ev0 {} + NE + n_ipa != table {}", hp.ev0, hp.table);
+        }
+        let languages = super::tokenizer::meta_str_array(&metag, "minitts.languages")?;
+        let frames_scale = md.f32("minitts.frames.scale")?;
+
+        let settings = Settings {
+            steps: md.usize("minitts.settings.steps")? as _,
+            temp: meta_f64(&metag, "minitts.settings.temp")?,
+            text: meta_f64(&metag, "minitts.settings.text")?,
+            voice: meta_f64(&metag, "minitts.settings.voice")?,
+            ref_gap: meta_bool(&metag, "minitts.settings.ref_gap")?,
+            dur_floor: md.opt_u32("minitts.settings.dur_floor").map(|v| v as i32).unwrap_or(0),
+            event_temp: meta_f64(&metag, "minitts.settings.event_temp")?,
+            max_frames_cap: md.usize("minitts.settings.max_frames_cap")? as _,
+            r50: super::tokenizer::meta_f64_array(&metag, "minitts.settings.r50")?,
+        };
+        if settings.r50.len() != languages.len() {
+            bail!("settings.r50 doesn't match languages");
+        }
+
+        let mut blocks = Vec::with_capacity(hp.layers);
+        for i in 0..hp.layers {
+            blocks.push(Block {
+                ln1_w: t(&format!("blocks.{i}.ln1.weight"))?,
+                ln1_b: t(&format!("blocks.{i}.ln1.bias"))?,
+                qkv: t(&format!("blocks.{i}.qkv.weight"))?,
+                o: t(&format!("blocks.{i}.o.weight"))?,
+                ln2_w: t(&format!("blocks.{i}.ln2.weight"))?,
+                ln2_b: t(&format!("blocks.{i}.ln2.bias"))?,
+                w1: t(&format!("blocks.{i}.w1.weight"))?,
+                w2: t(&format!("blocks.{i}.w2.weight"))?,
+            });
+        }
+
+        // Loop schedule. This checkpoint uses range mode: layers [a, b) are
+        // replayed `use` times with a per-pass residual gate.
+        let mut schedule = Vec::new();
+        let mut loop_gate = Vec::new();
+        let mut loop_emb = None;
+        if has_loop_a {
+            let a = md.usize("minitts.loop.a")? as i32;
+            let b = md.usize("minitts.loop.b")? as i32;
+            let n = md.usize("minitts.loop.n")? as i32;
+            let use_ = md.usize("minitts.loop.use")? as i32;
+            let mode = md.string("minitts.loop.mode")?;
+            if mode != "range" {
+                bail!("only loop.mode=range is supported, got {mode}");
+            }
+            for i in 0..b {
+                schedule.push(BlockApp { block: i as usize, pass: -1 });
+            }
+            for p in 0..use_ {
+                for i in a..b {
+                    schedule.push(BlockApp { block: i as usize, pass: p });
+                }
+            }
+            for i in b..hp.layers as i32 {
+                schedule.push(BlockApp { block: i as usize, pass: -1 });
+            }
+            let lg = t("loop_gate")?.flatten_all()?.to_vec1::<f32>()?;
+            if lg.len() != n as usize {
+                bail!("loop_gate doesn't fit the loop");
+            }
+            loop_gate = lg;
+            if has_loop_emb {
+                loop_emb = Some(t("loop_emb")?);
+            }
+        } else {
+            for i in 0..hp.layers {
+                schedule.push(BlockApp { block: i, pass: -1 });
+            }
+        }
+
+        if std::env::var_os("CRANE_NEUTTS_DUMP").is_some() {
+            eprint!("DUMP schedule:");
+            for app in &schedule {
+                eprint!(" ({},{})", app.block, app.pass);
+            }
+            eprintln!();
+            eprint!("DUMP loop_gate:");
+            for g in &loop_gate {
+                eprint!(" {g:.6}");
+            }
+            eprintln!();
+        }
+        let post_tag = md.opt_string("minitts.post.tag").unwrap_or_default();
+        let (post_a, post_b) = if post_tag.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                super::tokenizer::meta_f64_array(&metag, "minitts.post.a")?
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+                super::tokenizer::meta_f64_array(&metag, "minitts.post.b")?
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+            )
+        };
+
+        let spm = Spm::load(&metag, "minitts.spm.")?;
+        let qwen = Bpe::load(&metag, "minitts.qwen.")?;
+
+        let bos = t("bos")?;
+        let bos_host = bos.flatten_all()?.to_vec1::<f32>()?;
+
+        // RoPE tables (base 10000, split-half rotation).
+        let dh = hp.d / hp.heads;
+        let half = dh / 2;
+        let rope_n_pos = 4096usize;
+        let mut inv = Vec::with_capacity(half);
+        for i in 0..half {
+            let e = (2 * i) as f32 / dh as f32;
+            inv.push(1.0f32 / 10000.0f32.powf(e));
+        }
+        let pos = Tensor::arange(0i64, rope_n_pos as i64, device)?.to_dtype(DType::F32)?;
+        let inv_t = Tensor::from_vec(inv, (1, half), device)?;
+        let ang = pos.reshape((rope_n_pos, 1))?.broadcast_mul(&inv_t)?;
+        let rope_cos = ang.cos()?.contiguous()?;
+        let rope_sin = ang.sin()?.contiguous()?;
+
+        let head = FlowHead::new(device, settings.steps, hp.head_width, &mut |n| t(n))?;
+
+        Ok(Self {
+            hp,
+            settings,
+            languages,
+            device: device.clone(),
+            frames_scale,
+            emb: t("emb.weight")?,
+            inp: t("inp.weight")?,
+            bos,
+            bos_host,
+            ln_w: t("ln.weight")?,
+            ln_b: t("ln.bias")?,
+            zproj: t("zproj.weight")?,
+            ev_w: t("ev.weight")?,
+            ev_b: t("ev.bias")?,
+            blocks,
+            schedule,
+            loop_gate,
+            loop_emb,
+            post_tag,
+            post_a,
+            post_b,
+            fr_mean: t("frames.mean")?,
+            fr_down_t: t("frames.down_t")?,
+            fr_up_t: t("frames.up_t")?,
+            head,
+            rope_cos,
+            rope_sin,
+            rope_n_pos,
+            spm,
+            qwen,
+        })
+    }
+
+
+
+    pub fn lang_index(&self, iso: &str) -> i32 {
+        self.languages
+            .iter()
+            .position(|l| l == iso)
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    }
+
+    /// `FlowHead::logits`: event logits for one guide/context embedding.
+    pub fn event_logits(&self, z: &Tensor) -> Result<Tensor> {
+        Ok(z.matmul(&self.ev_w.t()?)?.broadcast_add(&self.ev_b)?)
+    }
+
+    /// Apply RoPE (split-half) to a `[n, heads, dh]` tensor at positions `pos`
+    /// (U32).
+    pub fn rope(&self, x: &Tensor, pos: &Tensor) -> Result<Tensor> {
+        let dh = x.dim(2)?;
+        let half = dh / 2;
+        let c = self.rope_cos.index_select(pos, 0)?.unsqueeze(1)?; // [n, 1, half]
+        let s = self.rope_sin.index_select(pos, 0)?.unsqueeze(1)?;
+        let x1 = x.narrow(2, 0, half)?;
+        let x2 = x.narrow(2, half, half)?;
+        let o1 = x1.broadcast_mul(&c)?.broadcast_sub(&x2.broadcast_mul(&s)?)?;
+        let o2 = x1.broadcast_mul(&s)?.broadcast_add(&x2.broadcast_mul(&c)?)?;
+        Ok(Tensor::cat(&[&o1, &o2], 2)?)
+    }
+
+    /// x (512-d voice frames) → model latents (xdim-d).
+    pub fn x_of_y(&self, y: &[f32], n: usize) -> Result<Vec<f32>> {
+        let y = Tensor::from_slice(y, (n, 512), &self.device)?;
+        let c = y.broadcast_sub(&self.fr_mean)?;
+        let x = c.matmul(&self.fr_down_t.t()?)?;
+        let x = (x / (self.frames_scale as f64))?;
+        Ok(x.flatten_all()?.to_vec1::<f32>()?)
+    }
+
+    /// Model latents → x (512-d voice frames).
+    pub fn y_of_x(&self, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let x = Tensor::from_slice(x, (n, self.hp.xdim), &self.device)?;
+        let s = (x * (self.frames_scale as f64))?;
+        let y = s.matmul(&self.fr_up_t.t()?)?;
+        let y = y.broadcast_add(&self.fr_mean)?;
+        Ok(y.flatten_all()?.to_vec1::<f32>()?)
+    }
+
+    /// `Generator::output_y`: latents → 512-d voice frames + the `affH`
+    /// output rescale.
+    pub fn output_y(&self, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let y = self.y_of_x(x, n)?;
+        if self.post_tag.is_empty() {
+            return Ok(y);
+        }
+        // dx = a * xp + b - xp in latent space, pushed back through up_t.
+        let xs = {
+            let yt = Tensor::from_slice(&y, (n, 512), &self.device)?;
+            let c = yt.broadcast_sub(&self.fr_mean)?;
+            c.matmul(&self.fr_down_t.t()?)?.flatten_all()?.to_vec1::<f32>()?
+        };
+        let mut dx = vec![0f32; n * self.hp.xdim];
+        for r in 0..n {
+            for k in 0..self.hp.xdim {
+                let xp = xs[r * self.hp.xdim + k];
+                dx[r * self.hp.xdim + k] = self.post_a[k] * xp + self.post_b[k] - xp;
+            }
+        }
+        let dxt = Tensor::from_slice(&dx, (n, self.hp.xdim), &self.device)?;
+        let up = dxt.matmul(&self.fr_up_t.t()?)?;
+        let yt = Tensor::from_slice(&y, (n, 512), &self.device)?;
+        let out = yt.broadcast_add(&up)?;
+        Ok(out.flatten_all()?.to_vec1::<f32>()?)
+    }
+}
+
+/// The denoiser's per-step time embeddings (`Model::compute_time_emb`):
+/// `[steps, head_width]`.
+pub(crate) fn compute_time_emb_table(
+    device: &Device,
+    s_steps: usize,
+    w: usize,
+    load: &mut impl FnMut(&str) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let freq = load("head.times.0.freq")?.flatten_all()?.to_vec1::<f32>()?;
+    let nf = freq.len();
+    let w0 = load("head.times.0.mlp.0.weight")?; // [W, 2nf]
+    let b0 = load("head.times.0.mlp.0.bias")?;
+    let w2 = load("head.times.0.mlp.2.weight")?; // [W, W]
+    let b2 = load("head.times.0.mlp.2.bias")?;
+    let alpha = load("head.times.0.mlp.3.alpha")?;
+    let mut ts: Vec<f32> = Vec::with_capacity(s_steps * 2 * nf);
+    for s in 0..s_steps {
+        let tt = (s as f64 / s_steps as f64) as f32;
+        for j in 0..nf {
+            let a = tt * freq[j];
+            ts.push(a.cos());
+        }
+        for j in 0..nf {
+            let a = tt * freq[j];
+            ts.push(a.sin());
+        }
+    }
+    let inp = Tensor::from_slice(&ts, (s_steps, 2 * nf), device)?;
+    let h1 = inp.matmul(&w0.t()?)?.broadcast_add(&b0)?.silu()?; // [S, W]
+    let h2 = h1.matmul(&w2.t()?)?.broadcast_add(&b2)?;
+    let mean = h2.mean_keepdim(D::Minus1)?;
+    let diff = h2.broadcast_sub(&mean)?;
+    let var = diff.broadcast_mul(&diff)?.mean_keepdim(D::Minus1)?;
+    // unbiased variance: var * W / (W - 1)
+    let var_u = (var * (w as f64 / (w as f64 - 1.0)))?;
+    let den = (var_u + 1e-5)?.sqrt()?;
+    let out = (h2.broadcast_mul(&alpha)?).broadcast_div(&den)?;
+    Ok(out.contiguous()?)
+}
+
+/// Layer norm as `ggml_norm`: (x - mean) / sqrt(var + eps) * w + b, biased var.
+pub fn layernorm(x: &Tensor, w: &Tensor, b: &Tensor, eps: f64) -> Result<Tensor> {
+    let mean = x.mean_keepdim(D::Minus1)?;
+    let diff = x.broadcast_sub(&mean)?;
+    let var = diff.broadcast_mul(&diff)?.mean_keepdim(D::Minus1)?;
+    let rstd = (var + eps)?.powf(-0.5)?;
+    let y = diff.broadcast_mul(&rstd)?;
+    Ok(y.broadcast_mul(w)?.broadcast_add(b)?)
+}
+
+/// RMS norm as `ggml_rms_norm`: x * rsqrt(mean(x²) + eps) * w.
+pub fn rmsnorm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
+    let sq = x.broadcast_mul(x)?;
+    let mean = sq.mean_keepdim(D::Minus1)?;
+    let rstd = (mean + eps)?.powf(-0.5)?;
+    Ok(x.broadcast_mul(&rstd)?.broadcast_mul(w)?)
+}
+
+/// The reference's fast tanh-GELU (quantized models use the sigmoid form):
+/// `v / (1 + exp(-2 * beta * (v + kappa v³)))`.
+pub(crate) fn gelu_fast(x: &Tensor) -> Result<Tensor> {
+    const BETA: f64 = 1.41421356237309504880f64 * 1.12837916709551257390f64 * 0.5;
+    const KAPPA: f64 = 0.044715;
+    let cube = x.broadcast_mul(x)?.broadcast_mul(x)?;
+    let inner = (x.broadcast_add(&(cube * KAPPA)?)? * BETA)?;
+    let e = (inner * -2.0)?.exp()?;
+    let den = (e + 1.0)?;
+    Ok(x.broadcast_div(&den)?)
+}
+
+/// Numerically-stable softmax over the last dimension.
+pub(crate) fn softmax_last(x: &Tensor) -> Result<Tensor> {
+    let max = x.max_keepdim(D::Minus1)?;
+    let e = x.broadcast_sub(&max)?.exp()?;
+    let sum = e.sum_keepdim(D::Minus1)?;
+    Ok(e.broadcast_div(&sum)?)
+}
+
+/// ggml's quantized inference rounds activations through q8_0 before every
+/// q8_0-weight matmul (`vec_dot_type = Q8_0`, `from_float = quantize_row_q8_0`):
+/// per 32-element block along the reduction dim, scale = f16(amax/127),
+/// q = round(x · (1/d_f32)), and the dot product uses q · f16(scale) against
+/// the dequantized weights. Reproducing that round-trip keeps this port
+/// numerically aligned with the reference engine. Set `CRANE_NEUTTS_F32_ACT=1`
+/// to skip it (higher precision, faster, but output diverges from the
+/// reference engine's sampled tokens).
+pub fn q8_act(x: &Tensor) -> Result<Tensor> {
+    if f32_act_enabled() {
+        return Ok(x.clone());
+    }
+    let dims = x.dims().to_vec();
+    let k = *dims.last().context("q8_act: empty tensor")?;
+    anyhow::ensure!(k % 32 == 0, "q8_act: reduction dim {k} not divisible by 32");
+    let rows = x.dim(0)?;
+    let xb = x.reshape((rows, k / 32, 32))?;
+    let amax = xb.abs()?.max_keepdim(D::Minus1)?; // [rows, nb, 1]
+    let d = (amax / 127.0f64)?;
+    let d16 = d.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+    // id = d ? 1/d : 0, from the *unrounded* f32 d (as in quantize_row_q8_0)
+    let id = d.gt(0.0f64)?.where_cond(&d.recip()?, &Tensor::zeros_like(&d)?)?;
+    let q = xb.broadcast_mul(&id)?.round()?;
+    let xp = q.broadcast_mul(&d16)?;
+    Ok(xp.reshape(dims)?)
+}
+
+fn f32_act_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CRANE_NEUTTS_F32_ACT").is_some())
+}
+
+/// One KV-cached branch of the backbone (the reference's `minitts::Branch`).
+///
+/// K and V are stored position-major as `[cap, heads, dh]`; new columns are
+/// written in place with `scatter_set`.
+pub struct Branch {
+    /// One K/V cache **per schedule app** (the reference keeps `k_[l]`/`v_[l]`
+    /// per app — revisited blocks must not see each other's K/V). K is stored
+    /// `[heads, dh, cap]`, V `[heads, cap, dh]`, both fully contiguous so the
+    /// CUDA matmul path accepts them; attention masks columns ≥ n_kv instead
+    /// of slicing.
+    k: Vec<Tensor>,
+    v: Vec<Tensor>,
+    pub cap: usize,
+    pub n_past: usize,
+    d: usize,
+    heads: usize,
+    dh: usize,
+}
+
+impl Branch {
+    pub fn new(device: &Device, d: usize, heads: usize, cap: usize, na: usize) -> Result<Self> {
+        let dh = d / heads;
+        let cap = (cap.max(256) + 63) / 64 * 64;
+        let mut k = Vec::with_capacity(na);
+        for _ in 0..na {
+            k.push(Tensor::zeros((heads, dh, cap), DType::F32, device)?);
+        }
+        let mut v = Vec::with_capacity(na);
+        for _ in 0..na {
+            v.push(Tensor::zeros((heads, cap, dh), DType::F32, device)?);
+        }
+        Ok(Self {
+            k,
+            v,
+            cap,
+            n_past: 0,
+            d,
+            heads,
+            dh,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.n_past = 0;
+    }
+
+    fn ensure(&mut self, need: usize) -> Result<()> {
+        if need <= self.cap {
+            return Ok(());
+        }
+        let device = self.k[0].device().clone();
+        let mut cap = self.cap;
+        while cap < need {
+            cap += cap / 2;
+        }
+        cap = (cap + 63) / 64 * 64;
+        let grow = cap - self.cap;
+        for l in 0..self.k.len() {
+            let zk = Tensor::zeros((self.heads, self.dh, grow), DType::F32, &device)?;
+            let zv = Tensor::zeros((self.heads, grow, self.dh), DType::F32, &device)?;
+            let nk = Tensor::cat(&[&self.k[l], &zk], 2)?;
+            let nv = Tensor::cat(&[&self.v[l], &zv], 1)?;
+            self.k[l] = nk;
+            self.v[l] = nv;
+        }
+        self.cap = cap;
+        Ok(())
+    }
+
+    /// Run one segment through the whole schedule and return the readout `z`
+    /// (`[z_dim]`) for its last position.
+    ///
+    /// `ids` carries model ids (≥ 0), [`FRAME_IN`] (-1) and [`BOS_IN`] (-2);
+    /// `frames` is `[n * xdim]` (zeros except at [`FRAME_IN`] rows).
+    pub fn forward(&mut self, bb: &Backbone, ids: &[i32], frames: &[f32]) -> Result<Tensor> {
+        let n = ids.len();
+        if n == 0 {
+            bail!("empty segment");
+        }
+        self.ensure(self.n_past + n)?;
+        let device = &bb.device;
+        let d = bb.hp.d;
+        let heads = bb.hp.heads;
+        let dh = d / heads;
+
+        // x = emb[ids] + xin·inp + badd
+        let ids_u: Vec<u32> = ids.iter().map(|&id| if id >= 0 { id as u32 } else { 0 }).collect();
+        let ids_t = Tensor::from_vec(ids_u, (n,), device)?;
+        let mut x = bb.emb.index_select(&ids_t, 0)?; // [n, d]
+        let xin = Tensor::from_slice(frames, (n, bb.hp.xdim), device)?;
+        // The reference rounds frame inputs through f16 on append.
+        let xin = xin.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+        x = x.broadcast_add(&xin.matmul(&bb.inp.t()?)?)?;
+        let mut badd = vec![0f32; n * d];
+        for (i, &id) in ids.iter().enumerate() {
+            if id == BOS_IN {
+                badd[i * d..(i + 1) * d].copy_from_slice(&bb.bos_host);
+            }
+        }
+        let badd = Tensor::from_slice(&badd, (n, d), device)?;
+        x = x.broadcast_add(&badd)?;
+
+        let pos: Vec<u32> = (0..n).map(|i| (self.n_past + i) as u32).collect();
+        let pos_t = Tensor::from_vec(pos, (n,), device)?;
+
+        let n_kv = self.n_past + n;
+        // The mask spans the whole cache capacity; columns ≥ n_kv stay -inf so
+        // the attention can use the full (contiguous) cache tensors.
+        let cap = self.cap;
+        let mut maskv = vec![f32::NEG_INFINITY; n * cap];
+        for i in 0..n {
+            for j in 0..n_kv {
+                if j <= self.n_past + i {
+                    maskv[i * cap + j] = 0.0;
+                }
+            }
+        }
+        let mask = Tensor::from_slice(&maskv, (n, cap), device)?;
+        let mask = mask.unsqueeze(0)?; // [1, n, cap]
+        let scale = 1.0f64 / (dh as f64).sqrt();
+
+        let apps = &bb.schedule;
+        let na = apps.len();
+        let mut x0: Option<Tensor> = None;
+        let mut u: Option<Tensor> = None;
+        let dump_act = std::env::var_os("CRANE_NEUTTS_DUMP").is_some() && self.n_past == 0;
+        if dump_act {
+            let xv = x.i(0)?.flatten_all()?.to_vec1::<f32>()?;
+            eprint!("DUMP rs x0:");
+            for v in xv.iter().take(6) {
+                eprint!(" {v:.6}");
+            }
+            eprintln!();
+        }
+        for (l, app) in apps.iter().enumerate() {
+            let p = app.pass;
+            if p >= 0 && (l == 0 || apps[l - 1].pass != p) {
+                x0 = Some(x.clone());
+                if let Some(le) = &bb.loop_emb {
+                    x = x.broadcast_add(&le.i(p as usize)?)?;
+                }
+                u = Some(x.clone());
+            }
+            let b = &bb.blocks[app.block];
+            let h = layernorm(&x, &b.ln1_w, &b.ln1_b, 1e-5)?;
+            if dump_act && l == 0 {
+                let hv = h.i(0)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs h0:");
+                for v in hv.iter().take(6) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+            }
+            let qkv = q8_act(&h)?.matmul(&b.qkv.t()?)?; // [n, 3d]
+            if dump_act && l == 0 {
+                let qv = qkv.i(0)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs qkv0:");
+                for v in qv.iter().take(6) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+            }
+            let q = qkv.narrow(1, 0, d)?.reshape((n, heads, dh))?;
+            let k = qkv.narrow(1, d, d)?.reshape((n, heads, dh))?;
+            let v = qkv.narrow(1, 2 * d, d)?.reshape((n, heads, dh))?;
+            let q = bb.rope(&q, &pos_t)?.permute((1, 0, 2))?.contiguous()?; // [H, n, dh]
+            let k = bb.rope(&k, &pos_t)?;
+            if dump_act && (l == 0 || l == 6) {
+                for row in [0usize, 1] {
+                    let qv = q.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                    eprint!("DUMP rs app{l} el{row} qr:");
+                    for v in qv.iter().take(4) {
+                        eprint!(" {v:.6}");
+                    }
+                    eprintln!();
+                    let kvv = k.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                    eprint!("DUMP rs app{l} el{row} kr:");
+                    for v in kvv.iter().take(4) {
+                        eprint!(" {v:.6}");
+                    }
+                    eprintln!();
+                }
+                let k0v = k.i(0)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app0 el0 k:");
+                for v in k0v.iter().take(4) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+                let kv = k.i(1)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app0 el1 k:");
+                for v in kv.iter().take(4) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+                let vv = v.i(1)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app0 el1 v:");
+                for v in vv.iter().take(4) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+            }
+
+            // The reference stores the KV cache as f16 for quantized models
+            // (`kv_type = GGML_TYPE_F16`); round through f16 so attention sees
+            // the same values.
+            let k = k.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+            let v = v.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+            if dump_act && l == 0 {
+                let k0v = k.i(0)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app0 el0 kv16:");
+                for v in k0v.iter().take(4) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+            }
+
+            // Write the new K/V columns in place. candle's scatter_set wants
+            // indexes shaped like the source, each element carrying its target
+            // position along the scatter dim.
+            let k_t = k.permute((1, 2, 0))?.contiguous()?; // [H, dh, n]
+            let v_t = v.permute((1, 0, 2))?.contiguous()?; // [H, n, dh]
+            let mut idxk = vec![0u32; heads * dh * n];
+            for i in 0..n {
+                for j in 0..heads * dh {
+                    idxk[j * n + i] = (self.n_past + i) as u32;
+                }
+            }
+            let idxk = Tensor::from_vec(idxk, (heads, dh, n), device)?;
+            self.k[l].scatter_set(&idxk, &k_t, 2)?;
+            let mut idxv2 = vec![0u32; heads * n * dh];
+            for i in 0..n {
+                for j in 0..heads * dh {
+                    idxv2[j * n + i] = (self.n_past + i) as u32;
+                }
+            }
+            let idxv2 = Tensor::from_vec(idxv2, (heads, n, dh), device)?;
+            self.v[l].scatter_set(&idxv2, &v_t, 1)?;
+
+            let k_cache = &self.k[l]; // [H, dh, cap] contiguous
+            let v_cache = &self.v[l]; // [H, cap, dh] contiguous
+            let scores = (q.matmul(&k_cache)? * scale)?;
+            let scores = scores.broadcast_add(&mask)?;
+            let pr = softmax_last(&scores)?;
+            if dump_act && l == 6 {
+                let xv = x.i(1)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app6 el1 x_in:");
+                for v in xv.iter().take(4) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+                let pv = pr.i((0, 1))?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app6 el1 probs(h0):");
+                for v in pv.iter().take(3) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+            }
+            if dump_act && l == 0 {
+                let pv = pr.i((0, 1))?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app0 el1 probs(head0):");
+                for v in pv.iter().take(3) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+                let sv = scores.i((0, 1))?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs app0 el1 scores(head0):");
+                for v in sv.iter().take(3) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
+            }
+            let a = pr.matmul(&v_cache)?.permute((1, 0, 2))?.contiguous()?.reshape((n, d))?;
+            if dump_act && (l == 0 || l == 6) {
+                for row in [0usize, 1] {
+                    let av = a.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                    eprint!("DUMP rs app0 el{row} a:");
+                    for v in av.iter().take(4) {
+                        eprint!(" {v:.6}");
+                    }
+                    eprintln!();
+                }
+            }
+            x = x.broadcast_add(&q8_act(&a)?.matmul(&b.o.t()?)?)?;
+            let h = layernorm(&x, &b.ln2_w, &b.ln2_b, 1e-5)?;
+            let hq = q8_act(&h)?;
+            let f = gelu_fast(&hq.matmul(&b.w1.t()?)?)?;
+            x = x.broadcast_add(&q8_act(&f)?.matmul(&b.w2.t()?)?)?;
+            if dump_act && l == 0 {
+                for row in [0usize, 1] {
+                    let xv = x.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                    eprint!("DUMP rs app0 el{row} x:");
+                    for v in xv.iter().take(6) {
+                        eprint!(" {v:.6}");
+                    }
+                    eprintln!();
+                }
+            }
+
+            if p >= 0 && (l + 1 == na || apps[l + 1].pass != p) {
+                let x0 = x0.take().unwrap();
+                let u = u.take().unwrap();
+                let gate = bb.loop_gate[p as usize];
+                x = x0.broadcast_add(&((x.broadcast_sub(&u)?) * (gate as f64))?)?;
+            }
+            if dump_act {
+                for row in [1usize, n - 1] {
+                    let xv = x.i(row)?.flatten_all()?.to_vec1::<f32>()?;
+                    eprint!("DUMP rs app{l} el{row} x:");
+                    for v in xv.iter().take(6) {
+                        eprint!(" {v:.6}");
+                    }
+                    eprintln!();
+                }
+            }
+        }
+
+        let last = x.i(n - 1)?.unsqueeze(0)?; // [1, d]
+        let ln = layernorm(&last, &bb.ln_w, &bb.ln_b, 1e-5)?;
+        let z = ln.matmul(&bb.zproj.t()?)?; // [1, z_dim]
+        self.n_past += n;
+        Ok(z)
+    }
+}
