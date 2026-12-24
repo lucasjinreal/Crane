@@ -37,10 +37,25 @@ pub fn q8_dot4(xs: &[BlockQ8_0], ys: [&[BlockQ8_0]; 4], nb: usize) -> (f32, f32,
     #[cfg(target_arch = "x86_64")]
     {
         use candle_core::quantized::k_quants::GgmlType;
+        // SAFETY: the pointers come from `&[BlockQ8_0]` slices of at least
+        // `nb` elements each; the impls read only their 34-byte repr(C)
+        // blocks, unaligned-safe (loadu + byte reads).
+        if is_x86_feature_detected!("avxvnni") {
+            // ggml's AVX-VNNI path (`arch/x86/quants.c`: dpbusd for the
+            // u8×s8 block dot) — the int32 block sums are exact integers,
+            // so this is bit-identical to the maddubs/madd path below.
+            return unsafe {
+                q8_dot4_impl_vnni(
+                    xs.as_ptr(),
+                    ys[0].as_ptr(),
+                    ys[1].as_ptr(),
+                    ys[2].as_ptr(),
+                    ys[3].as_ptr(),
+                    nb,
+                )
+            };
+        }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: the pointers come from `&[BlockQ8_0]` slices of at
-            // least `nb` elements each; `q8_dot4_impl` reads only their
-            // 34-byte repr(C) blocks, unaligned-safe (loadu + byte reads).
             return unsafe {
                 q8_dot4_impl(
                     xs.as_ptr(),
@@ -102,6 +117,62 @@ unsafe fn hsum_float_8(x: __m256) -> f32 {
         let res = _mm_add_ss(res, _mm_movehdup_ps(res));
         _mm_cvtss_f32(res)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avxvnni")]
+unsafe fn mul_sum_i8_pairs_float_vnni(x: __m256i, y: __m256i) -> __m256 {
+    unsafe {
+        let ax = _mm256_sign_epi8(x, x);
+        let sy = _mm256_sign_epi8(y, x);
+        let zero = _mm256_setzero_si256();
+        // u8×s8 four-way dot into int32 lanes — ggml's AVX-VNNI kernel.
+        let summed = _mm256_dpbusd_avx_epi32(zero, ax, sy);
+        _mm256_cvtepi32_ps(summed)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn q8_dot4_impl_vnni(
+    xs: *const BlockQ8_0,
+    y0: *const BlockQ8_0,
+    y1: *const BlockQ8_0,
+    y2: *const BlockQ8_0,
+    y3: *const BlockQ8_0,
+    nb: usize,
+) -> (f32, f32, f32, f32) {
+  unsafe {
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    for i in 0..nb {
+        let xb = (xs as *const u8).add(i * BLK);
+        let bx = _mm256_loadu_si256(xb.add(2).cast::<__m256i>());
+        let fdx = f16::from_bits(u16::from_le_bytes([*xb, *xb.add(1)])).to_f32();
+        macro_rules! col {
+            ($yptr:expr, $acc:expr) => {{
+                let yb = ($yptr as *const u8).add(i * BLK);
+                let by = _mm256_loadu_si256(yb.add(2).cast::<__m256i>());
+                let dy = f16::from_bits(u16::from_le_bytes([*yb, *yb.add(1)])).to_f32();
+                let d = _mm256_set1_ps(fdx * dy);
+                let q = mul_sum_i8_pairs_float_vnni(bx, by);
+                _mm256_fmadd_ps(d, q, $acc)
+            }};
+        }
+        acc0 = col!(y0, acc0);
+        acc1 = col!(y1, acc1);
+        acc2 = col!(y2, acc2);
+        acc3 = col!(y3, acc3);
+    }
+    (
+        hsum_float_8(acc0),
+        hsum_float_8(acc1),
+        hsum_float_8(acc2),
+        hsum_float_8(acc3),
+    )
+  }
 }
 
 #[cfg(target_arch = "x86_64")]

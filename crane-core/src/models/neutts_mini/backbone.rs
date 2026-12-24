@@ -616,19 +616,17 @@ fn branch_attn(
     // Decode segments only: at prefill-sized n, candle's tiled gemm beats
     // the serial fused kernel (it amortizes rows × columns); the fused
     // kernel's win is eliminating the ~64 µs/branch op-dispatch overhead.
-    if fused_attn_enabled() && matches!(device, Device::Cpu) && n <= 4 {
-        // SAFETY-free: storages are read through guards that live until the
-        // kernel returns; `n_past = n_kv - n` (build_input: n_kv = past + n).
-        crate::cpu_f32_slice!(_q_g, q_flat, q_r);
-        crate::cpu_f32_slice!(_k_g, k_flat, &br.k[layer]);
-        crate::cpu_f32_slice!(_v_g, v_flat, &br.v[layer]);
+    if fused_attn_enabled() && matches!(device, Device::Cpu) && n <= 4 && br.raw {
+        // Fused kernel straight onto the raw caches; `n_past = n_kv - n`
+        // (build_input: n_kv = past + n).
+        crate::cpu_f32_slice!(_q_g, _q_l, q_flat, q_r);
         let mut out = vec![0.0f32; n * d];
         super::attn::fused_attn(
             q_flat,
             q_row0,
             n,
-            k_flat,
-            v_flat,
+            &br.k_raw[layer],
+            &br.v_raw[layer],
             heads,
             dh,
             br.cap,
@@ -678,6 +676,18 @@ pub struct Branch {
     /// of slicing.
     k: Vec<Tensor>,
     v: Vec<Tensor>,
+    /// CPU raw caches (per app): K `[H*dh*cap]` laid out `[H, dh, cap]`,
+    /// V `[H*cap*dh]` laid out `[H, cap, dh]`. The decode executor writes
+    /// these with plain copies and the fused attention kernel reads them
+    /// directly — the candle scatter chain (`from_slice` + permute/contiguous
+    /// + idx builds + `scatter_set`) measured ~35-37 µs/branch against ~1-2 µs
+    /// here. Prefill-sized segments (n > 4) also write the Tensor caches,
+    /// which the candle attention chain reads; decode-only writes touch the
+    /// raw caches, and the next sentence builds fresh Branches, so the two
+    /// never desynchronise within a generation.
+    k_raw: Vec<Vec<f32>>,
+    v_raw: Vec<Vec<f32>>,
+    raw: bool,
     pub cap: usize,
     pub n_past: usize,
     d: usize,
@@ -697,9 +707,20 @@ impl Branch {
         for _ in 0..na {
             v.push(Tensor::zeros((heads, cap, dh), DType::F32, device)?);
         }
+        let raw = matches!(device, Device::Cpu);
+        let (mut k_raw, mut v_raw) = (Vec::with_capacity(na), Vec::with_capacity(na));
+        if raw {
+            for _ in 0..na {
+                k_raw.push(vec![0.0f32; heads * dh * cap]);
+                v_raw.push(vec![0.0f32; heads * cap * dh]);
+            }
+        }
         Ok(Self {
             k,
             v,
+            k_raw,
+            v_raw,
+            raw,
             cap,
             n_past: 0,
             d,
@@ -723,6 +744,27 @@ impl Branch {
         }
         cap = (cap + 63) / 64 * 64;
         let grow = cap - self.cap;
+        if self.raw {
+            let (heads, dh, old_cap) = (self.heads, self.dh, self.cap);
+            for l in 0..self.k_raw.len() {
+                let mut nk = vec![0.0f32; heads * dh * cap];
+                for hd in 0..heads * dh {
+                    let s = &self.k_raw[l][hd * old_cap..(hd + 1) * old_cap];
+                    let d = &mut nk[hd * cap..hd * cap + old_cap];
+                    d.copy_from_slice(s);
+                }
+                self.k_raw[l] = nk;
+                let mut nv = vec![0.0f32; heads * cap * dh];
+                for h in 0..heads {
+                    let s = &self.v_raw[l][h * old_cap * dh..h * old_cap * dh + old_cap * dh];
+                    let d = &mut nv[h * cap * dh..h * cap * dh + old_cap * dh];
+                    d.copy_from_slice(s);
+                }
+                self.v_raw[l] = nv;
+            }
+            self.cap = cap;
+            return Ok(());
+        }
         for l in 0..self.k.len() {
             let zk = Tensor::zeros((self.heads, self.dh, grow), DType::F32, &device)?;
             let zv = Tensor::zeros((self.heads, grow, self.dh), DType::F32, &device)?;
@@ -741,278 +783,14 @@ impl Branch {
     /// `ids` carries model ids (≥ 0), [`FRAME_IN`] (-1) and [`BOS_IN`] (-2);
     /// `frames` is `[n * xdim]` (zeros except at [`FRAME_IN`] rows).
     pub fn forward(&mut self, bb: &Backbone, ids: &[i32], frames: &[f32]) -> Result<Tensor> {
-        let n = ids.len();
-        if n == 0 {
-            bail!("empty segment");
-        }
-        self.ensure(self.n_past + n)?;
-        let device = &bb.device;
-        let d = bb.hp.d;
-        let heads = bb.hp.heads;
-        let dh = d / heads;
-
-        // x = emb[ids] + xin·inp + badd
-        let ids_u: Vec<u32> = ids.iter().map(|&id| if id >= 0 { id as u32 } else { 0 }).collect();
-        let ids_t = Tensor::from_vec(ids_u, (n,), device)?;
-        let mut x = bb.emb.index_select(&ids_t, 0)?; // [n, d]
-        let xin = Tensor::from_slice(frames, (n, bb.hp.xdim), device)?;
-        // The reference rounds frame inputs through f16 on append.
-        let xin = xin.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
-        x = x.broadcast_add(&xin.matmul(&bb.inp.t()?)?)?;
-        let mut badd = vec![0f32; n * d];
-        for (i, &id) in ids.iter().enumerate() {
-            if id == BOS_IN {
-                badd[i * d..(i + 1) * d].copy_from_slice(&bb.bos_host);
-            }
-        }
-        let badd = Tensor::from_slice(&badd, (n, d), device)?;
-        x = x.broadcast_add(&badd)?;
-
-        let pos: Vec<u32> = (0..n).map(|i| (self.n_past + i) as u32).collect();
-        let pos_t = Tensor::from_vec(pos, (n,), device)?;
-
-        let n_kv = self.n_past + n;
-        // The engine only ever views the n_kv valid cache columns in attention
-        // (`ggml_view_3d(kl, dh, n_kv, H, ...)`); matmul/softmax over the full
-        // capacity wastes O(cap) per app (cap can be ~4x the real length).
-        let mut maskv = vec![f32::NEG_INFINITY; n * n_kv];
-        for i in 0..n {
-            for j in 0..=self.n_past + i {
-                maskv[i * n_kv + j] = 0.0;
-            }
-        }
-        let mask = Tensor::from_slice(&maskv, (n, n_kv), device)?;
-        let mask = mask.unsqueeze(0)?; // [1, n, n_kv]
-        let scale = 1.0f64 / (dh as f64).sqrt();
-
-        let apps = &bb.schedule;
-        let na = apps.len();
-        let mut x0: Option<Tensor> = None;
-        let mut u: Option<Tensor> = None;
-        let dump_act = std::env::var_os("CRANE_NEUTTS_DUMP").is_some() && self.n_past == 0;
-        static FWD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let fwd = if dump_act {
-            FWD.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            0
-        };
-        if dump_act {
-            let xv = x.i(n - 1)?.flatten_all()?.to_vec1::<f32>()?;
-            eprint!("DUMP rs FWD{fwd} APP0 IN (last_id={}):", ids[n - 1]);
-            for v in xv.iter().take(8) {
-                eprint!(" {v:.6}");
-            }
-            eprintln!();
-        }
-        for (l, app) in apps.iter().enumerate() {
-            let p = app.pass;
-            if p >= 0 && (l == 0 || apps[l - 1].pass != p) {
-                x0 = Some(x.clone());
-                if let Some(le) = &bb.loop_emb {
-                    x = x.broadcast_add(&le.i(p as usize)?)?;
-                }
-                u = Some(x.clone());
-            }
-            let b = &bb.blocks[app.block];
-            let h = crate::ops::float_math::layer_norm::forward(&b.ln1, &x)?;
-            if dump_act && l == 0 {
-                let hv = h.i(0)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs h0:");
-                for v in hv.iter().take(6) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-            let qkv = b.qkv.forward(&h)?; // [n, 3d]
-            if dump_act && l == 0 {
-                let qv = qkv.i(0)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs qkv0:");
-                for v in qv.iter().take(6) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-            let q = qkv.narrow(1, 0, d)?.reshape((n, heads, dh))?;
-            let k = qkv.narrow(1, d, d)?.reshape((n, heads, dh))?;
-            let v = qkv.narrow(1, 2 * d, d)?.reshape((n, heads, dh))?;
-            let q = bb.rope(&q, &pos_t)?.permute((1, 0, 2))?.contiguous()?; // [H, n, dh]
-            let k = bb.rope(&k, &pos_t)?;
-            if dump_act && (l == 0 || l == 6) {
-                for row in [0usize, 1] {
-                    let qv = q.i(row)?.flatten_all()?.to_vec1::<f32>()?;
-                    eprint!("DUMP rs app{l} el{row} qr:");
-                    for v in qv.iter().take(4) {
-                        eprint!(" {v:.6}");
-                    }
-                    eprintln!();
-                    let kvv = k.i(row)?.flatten_all()?.to_vec1::<f32>()?;
-                    eprint!("DUMP rs app{l} el{row} kr:");
-                    for v in kvv.iter().take(4) {
-                        eprint!(" {v:.6}");
-                    }
-                    eprintln!();
-                }
-                let k0v = k.i(0)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app0 el0 k:");
-                for v in k0v.iter().take(4) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-                let kv = k.i(1)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app0 el1 k:");
-                for v in kv.iter().take(4) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-                let vv = v.i(1)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app0 el1 v:");
-                for v in vv.iter().take(4) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-
-            // The reference stores the KV cache as f16 for quantized models
-            // (`kv_type = GGML_TYPE_F16`); round through f16 so attention sees
-            // the same values.
-            let k = k.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
-            let v = v.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
-            if dump_act && l == 0 {
-                let k0v = k.i(0)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app0 el0 kv16:");
-                for v in k0v.iter().take(4) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-
-            // Write the new K/V columns in place. candle's scatter_set wants
-            // indexes shaped like the source, each element carrying its target
-            // position along the scatter dim.
-            let k_t = k.permute((1, 2, 0))?.contiguous()?; // [H, dh, n]
-            let v_t = v.permute((1, 0, 2))?.contiguous()?; // [H, n, dh]
-            let mut idxk = vec![0u32; heads * dh * n];
-            for i in 0..n {
-                for j in 0..heads * dh {
-                    idxk[j * n + i] = (self.n_past + i) as u32;
-                }
-            }
-            let idxk = Tensor::from_vec(idxk, (heads, dh, n), device)?;
-            self.k[l].scatter_set(&idxk, &k_t, 2)?;
-            let idxv2 = Tensor::from_vec({
-                // (heads, n, dh) layout: element (h, i, d) lives at flat
-                // h*n*dh + i*dh + d and must carry target position n_past+i.
-                let mut v = vec![0u32; heads * n * dh];
-                for h in 0..heads {
-                    for i in 0..n {
-                        let p = (self.n_past + i) as u32;
-                        for d in 0..dh {
-                            v[h * n * dh + i * dh + d] = p;
-                        }
-                    }
-                }
-                v
-            }, (heads, n, dh), device)?;
-            self.v[l].scatter_set(&idxv2, &v_t, 1)?;
-
-            let k_cache = self.k[l].narrow(2, 0, n_kv)?; // [H, dh, n_kv] view
-            let v_cache = self.v[l].narrow(1, 0, n_kv)?; // [H, n_kv, dh] view
-            // candle's matmul on non-CPU devices requires contiguous operands;
-            // the narrowed views are strided (row stride = cap). Copying is
-            // ~0.4 MB/app there — negligible; CPU handles strides natively.
-            let (k_cache, v_cache) = if matches!(device, Device::Cpu) {
-                (k_cache, v_cache)
-            } else {
-                (k_cache.contiguous()?, v_cache.contiguous()?)
-            };
-            let scores = (q.matmul(&k_cache)? * scale)?;
-            let scores = scores.broadcast_add(&mask)?;
-            let pr = softmax_last(&scores)?;
-            if dump_act && l == 6 {
-                let xv = x.i(1)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app6 el1 x_in:");
-                for v in xv.iter().take(4) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-                let pv = pr.i((0, 1))?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app6 el1 probs(h0):");
-                for v in pv.iter().take(3) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-            if dump_act && l == 0 {
-                let pv = pr.i((0, 1))?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app0 el1 probs(head0):");
-                for v in pv.iter().take(3) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-                let sv = scores.i((0, 1))?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs app0 el1 scores(head0):");
-                for v in sv.iter().take(3) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-            let a = pr.matmul(&v_cache)?.permute((1, 0, 2))?.contiguous()?.reshape((n, d))?;
-            if dump_act && (l == 0 || l == 6) {
-                for row in [0usize, 1] {
-                    let av = a.i(row)?.flatten_all()?.to_vec1::<f32>()?;
-                    eprint!("DUMP rs app0 el{row} a:");
-                    for v in av.iter().take(4) {
-                        eprint!(" {v:.6}");
-                    }
-                    eprintln!();
-                }
-            }
-            x = x.broadcast_add(&b.o.forward(&a)?)?;
-            let h = crate::ops::float_math::layer_norm::forward(&b.ln2, &x)?;
-            let f = gelu_fast(&b.w1.forward(&h)?)?;
-            x = x.broadcast_add(&b.w2.forward(&f)?)?;
-            if dump_act && l == 0 {
-                for row in [0usize, 1] {
-                    let xv = x.i(row)?.flatten_all()?.to_vec1::<f32>()?;
-                    eprint!("DUMP rs app0 el{row} x:");
-                    for v in xv.iter().take(6) {
-                        eprint!(" {v:.6}");
-                    }
-                    eprintln!();
-                }
-            }
-
-            if dump_act {
-                let xv = x.i(n - 1)?.flatten_all()?.to_vec1::<f32>()?;
-                eprint!("DUMP rs FWD{fwd} APP{l} OUT:");
-                for v in xv.iter().take(8) {
-                    eprint!(" {v:.6}");
-                }
-                eprintln!();
-            }
-
-            if p >= 0 && (l + 1 == na || apps[l + 1].pass != p) {
-                let x0 = x0.take().unwrap();
-                let u = u.take().unwrap();
-                let gate = bb.loop_gate[p as usize];
-                x = x0.broadcast_add(&((x.broadcast_sub(&u)?) * (gate as f64))?)?;
-            }
-            if dump_act {
-                for row in [1usize, n - 1] {
-                    let xv = x.i(row)?.flatten_all()?.to_vec1::<f32>()?;
-                    eprint!("DUMP rs app{l} el{row} x:");
-                    for v in xv.iter().take(6) {
-                        eprint!(" {v:.6}");
-                    }
-                    eprintln!();
-                }
-            }
-        }
-
-        let last = x.i(n - 1)?.unsqueeze(0)?; // [1, d]
-        let ln = crate::ops::float_math::layer_norm::forward(&bb.ln, &last)?;
-        let z = ln.matmul(&bb.zproj.t()?)?; // [1, z_dim]
-        self.n_past += n;
+        // Single-branch pass through the same stacked machinery as
+        // `forward_pair` (no voice branch): refit/pause/bench use this.
+        // Routing through `forward_pair` keeps the cache writes in one place
+        // — the raw caches (read by the fused decode attention) and the
+        // Tensor caches (read by the candle prefill attention) stay
+        // consistent; a separate inline path would silently write only one
+        // of them.
+        let (z, _) = forward_pair(bb, self, None, ids, frames, None, None)?;
         Ok(z)
     }
 }
@@ -1058,6 +836,11 @@ pub fn decode_step_exec(
     ws: &mut super::exec::ExecWs,
 ) -> Result<(Tensor, Tensor)> {
     use super::exec::{self, ExecWs};
+    use std::sync::atomic::Ordering::Relaxed;
+    let prof = STAGES_PROF.get_or_init(|| std::env::var_os("CRANE_NEUTTS_PROF").is_some());
+    let t_all = std::time::Instant::now();
+    let mut g_ns: u128 = 0;
+    let mut a_ns: u128 = 0;
     let _ = ws.max_m;
     let device = &bb.device;
     let d = bb.hp.d;
@@ -1111,8 +894,8 @@ pub fn decode_step_exec(
         let b = &bb.blocks[app.block];
 
         // ln1 → h (candle-nn's fused CPU layer_norm, replicated).
-        crate::cpu_f32_slice!(_lg1, _ll1, b.ln1.weight());
-        crate::cpu_f32_slice!(_bg1, _bl1, b.ln1.bias().expect("ln1 bias"));
+        crate::cpu_f32_slice!(_lg1, _ll1g, _ll1, b.ln1.weight());
+        crate::cpu_f32_slice!(_bg1, _bl1g, _bl1, b.ln1.bias().expect("ln1 bias"));
         exec::ln_rows(
             &ws.x[..m * d],
             &mut ws.h[..m * d],
@@ -1124,7 +907,11 @@ pub fn decode_step_exec(
         );
 
         // qkv → [m, 3d]; split q/k/v into contiguous [m, d] each.
+        let tq = std::time::Instant::now();
         exec::q8_exec(&b.qkv, &ws.h[..m * d], m, d, &mut ws.qkv[..m * 3 * d], &mut ws.lhs)?;
+        if *prof {
+            g_ns += tq.elapsed().as_nanos();
+        }
         for i in 0..m {
             ws.q_all[i * d..(i + 1) * d]
                 .copy_from_slice(&ws.qkv[i * 3 * d..i * 3 * d + d]);
@@ -1158,27 +945,32 @@ pub fn decode_step_exec(
         exec::f16rt_rows(&mut ws.k_r[..m * d]);
         exec::f16rt_rows(&mut ws.v_all[..m * d]);
 
-        // Per-branch scatter + fused attention into the stacked `a`.
+        // Per-branch raw scatter + fused attention into the stacked `a`
+        // (decode segments: plain copies onto the raw caches, no Tensors).
+        let ta = std::time::Instant::now();
         {
-            let k_t = Tensor::from_slice(&ws.k_r[..m_c * d], (m_c, heads, dh), device)?;
-            let v_t = Tensor::from_slice(&ws.v_all[..m_c * d], (m_c, heads, dh), device)?;
-            scatter_kv(c, l, &k_t, &v_t, m_c, device)?;
+            scatter_kv_raw(c, l, &ws.k_r[..m_c * d], &ws.v_all[..m_c * d], m_c, heads, dh);
             fused_attn_exec(bb, c, l, &ws.q_r, 0, m_c, n_kv_c, scale, d, &mut ws.a[..m_c * d])?;
         }
         {
-            let k_t = Tensor::from_slice(&ws.k_r[m_c * d..m * d], (m_v, heads, dh), device)?;
-            let v_t = Tensor::from_slice(&ws.v_all[m_c * d..m * d], (m_v, heads, dh), device)?;
-            scatter_kv(v, l, &k_t, &v_t, m_v, device)?;
+            scatter_kv_raw(v, l, &ws.k_r[m_c * d..m * d], &ws.v_all[m_c * d..m * d], m_v, heads, dh);
             fused_attn_exec(bb, v, l, &ws.q_r, m_c, m_v, n_kv_v, scale, d, &mut ws.a[m_c * d..m * d])?;
+        }
+        if *prof {
+            a_ns += ta.elapsed().as_nanos();
         }
 
         // o → residual.
+        let to = std::time::Instant::now();
         exec::q8_exec(&b.o, &ws.a[..m * d], m, d, &mut ws.o[..m * d], &mut ws.lhs)?;
+        if *prof {
+            g_ns += to.elapsed().as_nanos();
+        }
         exec::add_rows(&mut ws.x[..m * d], &ws.o[..m * d]);
 
         // ln2 → w1 → gelu → w2 → residual.
-        crate::cpu_f32_slice!(_lg2, _ll2, b.ln2.weight());
-        crate::cpu_f32_slice!(_bg2, _bl2, b.ln2.bias().expect("ln2 bias"));
+        crate::cpu_f32_slice!(_lg2, _ll2g, _ll2, b.ln2.weight());
+        crate::cpu_f32_slice!(_bg2, _bl2g, _bl2, b.ln2.bias().expect("ln2 bias"));
         exec::ln_rows(
             &ws.x[..m * d],
             &mut ws.h2[..m * d],
@@ -1188,9 +980,17 @@ pub fn decode_step_exec(
             _bl2,
             b.ln2.eps() as f32,
         );
+        let tw = std::time::Instant::now();
         exec::q8_exec(&b.w1, &ws.h2[..m * d], m, d, &mut ws.w1f[..m * ffn], &mut ws.lhs)?;
+        if *prof {
+            g_ns += tw.elapsed().as_nanos();
+        }
         exec::gelu_fast_rows(&mut ws.w1f[..m * ffn]);
+        let tw2 = std::time::Instant::now();
         exec::q8_exec(&b.w2, &ws.w1f[..m * ffn], m, ffn, &mut ws.w2o[..m * d], &mut ws.lhs)?;
+        if *prof {
+            g_ns += tw2.elapsed().as_nanos();
+        }
         exec::add_rows(&mut ws.x[..m * d], &ws.w2o[..m * d]);
 
         // Pass-end gate: x = x0 + (x - u) * gate (f32 cast pinned
@@ -1205,8 +1005,8 @@ pub fn decode_step_exec(
 
     // Readout: last row of each branch → ln → zproj (f32 matmul stays on
     // candle — one small call per branch, bit-identical by construction).
-    crate::cpu_f32_slice!(_lg, _ll, bb.ln.weight());
-    crate::cpu_f32_slice!(_bg, _bl, bb.ln.bias().expect("ln bias"));
+    crate::cpu_f32_slice!(_lg, _llg, _ll, bb.ln.weight());
+    crate::cpu_f32_slice!(_bg, _blg, _bl, bb.ln.bias().expect("ln bias"));
     let eps = bb.ln.eps() as f32;
     let zt = bb.zproj.t()?;
     let mut lnbuf = vec![0.0f32; d];
@@ -1219,6 +1019,15 @@ pub fn decode_step_exec(
     let lt_v = Tensor::from_slice(&lnbuf_v, (1, d), device)?;
     let z_v = lt_v.matmul(&zt)?;
     v.n_past += m_v;
+    if *prof {
+        ST_GEMV_NS.fetch_add(g_ns as u64, Relaxed);
+        ST_ATTN_NS.fetch_add(a_ns as u64, Relaxed);
+        ST_OTHER_NS.fetch_add(
+            t_all.elapsed().as_nanos().saturating_sub(g_ns + a_ns) as u64,
+            Relaxed,
+        );
+        ST_CALLS.fetch_add(1, Relaxed);
+    }
     Ok((z_c, z_v))
 }
 
@@ -1238,14 +1047,12 @@ fn fused_attn_exec(
 ) -> Result<()> {
     let heads = bb.hp.heads;
     let dh = bb.hp.d / heads;
-    crate::cpu_f32_slice!(_kg, k_flat, &br.k[l]);
-    crate::cpu_f32_slice!(_vg, v_flat, &br.v[l]);
     super::attn::fused_attn(
         q,
         q_off,
         n,
-        k_flat,
-        v_flat,
+        &br.k_raw[l],
+        &br.v_raw[l],
         heads,
         dh,
         br.cap,
@@ -1358,7 +1165,7 @@ pub fn forward_pair(
             (Some(_), Some(_pv), Some(mv)) => {
                 let k = k_r.narrow(0, m_c, m_v)?;
                 let vv = v_r.narrow(0, m_c, m_v)?;
-                let vb = v.as_ref().unwrap();
+                let vb: &mut Branch = v.as_mut().unwrap();
                 scatter_kv(vb, l, &k, &vv, m_v, device)?;
                 let a_v =
                     branch_attn(device, &q_r, m_c, m_v, vb, l, n_kv_v, scale, mv, bb, heads, dh, d)?;
@@ -1492,9 +1299,60 @@ fn build_input(
 /// Write one segment's K/V columns into a branch's caches (f16-rounded
 /// values), ggml's kv_store equivalent. `scatter_set` mutates the storage
 /// in place, so an immutable branch borrow suffices.
-fn scatter_kv(br: &Branch, l: usize, k: &Tensor, v: &Tensor, n: usize, device: &Device) -> Result<()> {
+/// Raw cache write from flat `[n, H, dh]` values — plain copies, no candle
+/// ops. K `[H, dh, cap]`: `K[h, d, n_past+i] = kv[i, h, d]`; V `[H, cap, dh]`:
+/// `V[h, n_past+i, d] = vv[i, h, d]`.
+fn scatter_kv_raw(
+    br: &mut Branch,
+    l: usize,
+    kv: &[f32],
+    vv: &[f32],
+    n: usize,
+    heads: usize,
+    dh: usize,
+) {
+    let cap = br.cap;
+    let kr = &mut br.k_raw[l];
+    for i in 0..n {
+        let p = br.n_past + i;
+        for h in 0..heads {
+            for dd in 0..dh {
+                kr[h * dh * cap + dd * cap + p] = kv[i * heads * dh + h * dh + dd];
+            }
+        }
+    }
+    let vr = &mut br.v_raw[l];
+    for i in 0..n {
+        let p = br.n_past + i;
+        for h in 0..heads {
+            let s = i * heads * dh + h * dh;
+            let dst = &mut vr[h * cap * dh + p * dh..h * cap * dh + (p + 1) * dh];
+            dst.copy_from_slice(&vv[s..s + dh]);
+        }
+    }
+}
+
+fn scatter_kv(
+    br: &mut Branch,
+    l: usize,
+    k: &Tensor,
+    v: &Tensor,
+    n: usize,
+    device: &Device,
+) -> Result<()> {
     let heads = k.dim(1)?;
     let dh = k.dim(2)?;
+    if br.raw {
+        crate::cpu_f32_slice!(_kg, _kl, kf, k);
+        crate::cpu_f32_slice!(_vg, _vl, vf, v);
+        scatter_kv_raw(br, l, kf, vf, n, heads, dh);
+        if n <= 4 {
+            // Decode-sized segment: the fused attention reads the raw caches
+            // and the candle chain never sees these columns — skip the
+            // Tensor scatter_set chain entirely.
+            return Ok(());
+        }
+    }
     let k_t = k.permute((1, 2, 0))?.contiguous()?; // [H, dh, n]
     let v_t = v.permute((1, 0, 2))?.contiguous()?; // [H, n, dh]
     let mut idxk = vec![0u32; heads * dh * n];
@@ -1503,6 +1361,9 @@ fn scatter_kv(br: &Branch, l: usize, k: &Tensor, v: &Tensor, n: usize, device: &
             idxk[j * n + i] = (br.n_past + i) as u32;
         }
     }
+    // Tensor caches: prefill-sized segments (the candle attention chain
+    // reads them) and non-raw devices.
+    {
     let idxk = Tensor::from_vec(idxk, (heads, dh, n), device)?;
     br.k[l].scatter_set(&idxk, &k_t, 2)?;
     let idxv2 = Tensor::from_vec({
@@ -1520,6 +1381,7 @@ fn scatter_kv(br: &Branch, l: usize, k: &Tensor, v: &Tensor, n: usize, device: &
         v
     }, (heads, n, dh), device)?;
     br.v[l].scatter_set(&idxv2, &v_t, 1)?;
+    }
     Ok(())
 }
 

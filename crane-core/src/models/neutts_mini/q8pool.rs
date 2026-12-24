@@ -17,7 +17,6 @@
 use candle_core::quantized::k_quants::BlockQ8_0;
 use half::f16;
 
-use super::pool::{self, Job};
 use super::q8avx::q8_dot4;
 
 /// Quantize `m` lhs rows of `k` elements into packed q8_0 blocks —
@@ -76,7 +75,7 @@ struct QJob<'a> {
 // window per row of `dst` and reads only immutable shared inputs.
 unsafe impl Sync for QJob<'_> {}
 
-impl Job for QJob<'_> {
+impl QJob<'_> {
     fn run(&self, start: usize, end: usize) {
         for q in start..end {
             let col = q * 4;
@@ -132,7 +131,6 @@ pub fn matmul_packed_into(
     lhs.clear();
     quantize_lhs_into(x, m, k, lhs);
     let quads = n / 4;
-    let chunk = (quads / (pool::pool().threads() * 2)).max(1);
     let job = QJob {
         lhs: lhs.as_slice(),
         w: blocks,
@@ -141,7 +139,10 @@ pub fn matmul_packed_into(
         n,
         dst: dst.as_mut_ptr(),
     };
-    pool::pool().run(quads, chunk, &job);
+    // candle's persistent barrier pool (per-worker slot spin/park dispatch —
+    // measured faster than the hand-rolled spin pool: the same pool
+    // `k_quants` uses, so the comparison isolates the kernel).
+    candle_core::utils::barrier_pool().execute_chunked(quads, |range| job.run(range.start, range.end));
 }
 
 #[cfg(test)]

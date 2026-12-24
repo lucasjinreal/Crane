@@ -279,10 +279,26 @@ pub fn fused_attn(
 
 #[macro_export]
 macro_rules! cpu_f32_slice {
-    ($guard:ident, $slice:ident, $tensor:expr) => {
-        let ($guard, _) = $tensor.storage_and_layout();
+    ($guard:ident, $layout:ident, $slice:ident, $tensor:expr) => {
+        let ($guard, $layout) = $tensor.storage_and_layout();
         let $slice: &[f32] = match &*$guard {
-            candle_core::Storage::Cpu(cs) => cs.as_slice::<f32>()?,
+            candle_core::Storage::Cpu(cs) => {
+                // narrow/permute views SHARE the whole storage and only
+                // record their first element in `layout.start_offset` —
+                // slice from there. The fused paths index the slice as
+                // contiguous rows, so a strided view must fail loudly
+                // instead of silently reading the wrong elements.
+                let full = cs.as_slice::<f32>()?;
+                if !$layout.is_contiguous() {
+                    return Err(candle_core::Error::msg(format!(
+                        "fused attn needs contiguous CPU views, got shape {:?} strides {:?}",
+                        $layout.shape(),
+                        $layout.stride()
+                    ))
+                    .into());
+                }
+                &full[$layout.start_offset()..]
+            }
             other => {
                 return Err(candle_core::Error::msg(format!(
                     "fused attn needs CPU storage, got {other:?}"
