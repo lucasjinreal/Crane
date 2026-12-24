@@ -50,7 +50,7 @@ pub struct Args {
     /// `config.json`; set this only if auto-detection picks the wrong one.
     /// Known values: `auto`, `gemma4`, `gemma4_vl`, `hunyuan`, `minicpm5`,
     /// `minicpmv46`, `minicpmo`, `qwen25`, `qwen3`, `qwen3_5`, `qwen3_5_vl`, `qwen4_exp`,
-    /// `qwen3_tts`, `voxtral_tts`, `kokoro`, `voxcpm2`, `paddleocr_vl`,
+    /// `inkling2`, `qwen3_tts`, `voxtral_tts`, `kokoro`, `voxcpm2`, `paddleocr_vl`,
     /// `qwen3_asr`.
     #[arg(long, default_value = "auto", help_heading = "Model")]
     pub model_type: String,
@@ -154,10 +154,13 @@ pub struct Args {
     /// full `mmproj-model-f16.gguf` is preferred over the `-4x` one).
     #[arg(long, help_heading = "Model")]
     pub mmproj: Option<String>,
-    /// MiniCPM-V only: enable DSpark speculative decoding with this drafter —
-    /// the `MiniCPM-V-4.7-1B-DSpark` checkpoint directory or a
-    /// `dspark-*.gguf` file. Output is unchanged (greedy verification); only
-    /// the speed differs, mostly on code/math-like text.
+    /// Enable DSpark speculative decoding with this drafter. MiniCPM-V: the
+    /// `MiniCPM-V-4.7-1B-DSpark` checkpoint directory or a `dspark-*.gguf`
+    /// file. Inkling 2: the HF checkpoint directory holding `config.json` and
+    /// `mtp.safetensors` (the drafter ships with the checkpoint, not in the
+    /// GGUF); used for greedy requests (temperature 0, no penalties or
+    /// grammar). Output is unchanged (greedy verification); only the speed
+    /// differs, mostly on code/math-like text.
     #[arg(long, help_heading = "Model")]
     pub dspark: Option<String>,
     /// API key required to access non-exempt endpoints (`/health`,
@@ -1830,6 +1833,7 @@ pub async fn run(mut args: Args) -> Result<()> {
             format,
             args.quant.as_deref(),
             promotion.as_ref(),
+            args.dspark.as_deref(),
         )?;
         info!(
             "Model loaded successfully (type: {}, format: {:?})",

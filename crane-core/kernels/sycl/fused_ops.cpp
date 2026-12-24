@@ -174,6 +174,30 @@ extern "C" int crane_fused_silu_mul_sycl(void *queue, int dtype,
   }
 }
 
+// The sub-group's best (value, expert) over each lane's `ept` candidates
+// `wt[i]` (expert `lane + i * SGW`); ties go to the smaller expert id.
+template <int SGW, int MAX_EPT>
+inline void subgroup_argmax(const sycl::sub_group &sg, const float (&wt)[MAX_EPT], int ept,
+                            int lane, int n_experts, float &best, int &best_e) {
+  best = -INFINITY;
+  best_e = n_experts;
+  for (int i = 0; i < ept; ++i) {
+    const int e = lane + i * SGW;
+    if (e < n_experts && (wt[i] > best || (wt[i] == best && e < best_e))) {
+      best = wt[i];
+      best_e = e;
+    }
+  }
+  for (int mask = SGW / 2; mask > 0; mask /= 2) {
+    const float ov = sycl::permute_group_by_xor(sg, best, mask);
+    const int oe = sycl::permute_group_by_xor(sg, best_e, mask);
+    if (ov > best || (ov == best && oe < best_e)) {
+      best = ov;
+      best_e = oe;
+    }
+  }
+}
+
 // Fused top-K MoE routing, the SYCL port of `kernels/cuda/topk_moe.cu`:
 // softmax over a token's expert logits, `top_k` rounds of sub-group argmax
 // (ties to the smaller expert id), optional renormalization. One 16-lane
@@ -223,23 +247,9 @@ extern "C" int crane_topk_moe_sycl(void *queue, const float *logits, uint32_t *o
           float *ws = out_weights + size_t(token) * top_k;
           float picked = 0.f;
           for (int k = 0; k < top_k; ++k) {
-            float best = -INFINITY;
-            int best_e = n_experts;
-            for (int i = 0; i < ept; ++i) {
-              const int e = lane + i * SGW;
-              if (e < n_experts && (wt[i] > best || (wt[i] == best && e < best_e))) {
-                best = wt[i];
-                best_e = e;
-              }
-            }
-            for (int mask = SGW / 2; mask > 0; mask /= 2) {
-              const float ov = sycl::permute_group_by_xor(sg, best, mask);
-              const int oe = sycl::permute_group_by_xor(sg, best_e, mask);
-              if (ov > best || (ov == best && oe < best_e)) {
-                best = ov;
-                best_e = oe;
-              }
-            }
+            float best;
+            int best_e;
+            subgroup_argmax<SGW, MAX_EPT>(sg, wt, ept, lane, n_experts, best, best_e);
             if (lane == 0) {
               ids[k] = uint32_t(best_e);
               ws[k] = best;
@@ -256,6 +266,115 @@ extern "C" int crane_topk_moe_sycl(void *queue, const float *logits, uint32_t *o
             }
           }
         });
+    return 0;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());
+    return 1;
+  } catch (...) {
+    return 1;
+  }
+}
+
+// Sigmoid top-K routing (DeepSeek-V3 style; Inkling 2): scores
+// sigmoid(logit), the top `top_k` of score + bias (bias may be null) are
+// selected, and the selected unbiased scores are normalized to sum to 1
+// (+1e-20, llama.cpp's `expert_weights_norm_eps`) and multiplied by `scale`.
+// Same layout and limits as `crane_topk_moe_sycl`.
+extern "C" int crane_topk_sigmoid_sycl(void *queue, const float *logits, const float *bias,
+                                       uint32_t *out_ids, float *out_weights, int n_tokens,
+                                       int n_experts, int top_k, float scale) {
+  constexpr int SGW = 16;
+  constexpr int MAX_EPT = 32;
+  try {
+    auto &q = *static_cast<sycl::queue *>(queue);
+    q.parallel_for(
+        sycl::nd_range<1>(size_t(n_tokens) * SGW, SGW),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGW)]] {
+          const auto sg = it.get_sub_group();
+          const int token = int(it.get_group_linear_id());
+          const int lane = int(sg.get_local_linear_id());
+          const int ept = (n_experts + SGW - 1) / SGW;
+          const float *row = logits + size_t(token) * n_experts;
+          float sel[MAX_EPT];
+          float score[MAX_EPT];
+          for (int i = 0; i < MAX_EPT; ++i) {
+            const int e = lane + i * SGW;
+            if (i < ept && e < n_experts) {
+              score[i] = 1.f / (1.f + sycl::exp(-row[e]));
+              sel[i] = score[i] + (bias ? bias[e] : 0.f);
+              if (sycl::isnan(sel[i])) {
+                sel[i] = -FLT_MAX;
+              }
+            } else {
+              score[i] = 0.f;
+              sel[i] = -INFINITY;
+            }
+          }
+          uint32_t *ids = out_ids + size_t(token) * top_k;
+          float *ws = out_weights + size_t(token) * top_k;
+          float picked = 0.f;
+          for (int k = 0; k < top_k; ++k) {
+            float best;
+            int best_e;
+            subgroup_argmax<SGW, MAX_EPT>(sg, sel, ept, lane, n_experts, best, best_e);
+            // The owning lane holds the unbiased score; broadcast it.
+            const int owner = best_e % SGW;
+            const float mine = owner == lane ? score[best_e / SGW] : 0.f;
+            const float s = sycl::reduce_over_group(sg, mine, sycl::plus<float>());
+            if (lane == 0) {
+              ids[k] = uint32_t(best_e);
+              ws[k] = s;
+            }
+            picked += s;
+            if (owner == lane) {
+              sel[best_e / SGW] = -INFINITY;
+            }
+          }
+          if (lane == 0) {
+            const float mul = scale / (picked + 1e-20f);
+            for (int k = 0; k < top_k; ++k) {
+              ws[k] *= mul;
+            }
+          }
+        });
+    return 0;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());
+    return 1;
+  } catch (...) {
+    return 1;
+  }
+}
+
+// Soft-capped SiLU ("SITU", Inkling 2's expert activation), reading gate and
+// up rows with their own row strides (views of a fused gate/up output):
+//   out = gc tanh(g / gc) sigmoid(g) * uc tanh(u / uc), out [rows, inter] F32.
+// dtype tags: 0 = f32, 1 = f16 (gate and up).
+extern "C" int crane_situ_sycl(void *queue, int dtype, const void *gate, size_t gate_stride,
+                               const void *up, size_t up_stride, float *out, int rows,
+                               int inter, float gate_cap, float up_cap) {
+  try {
+    auto &q = *static_cast<sycl::queue *>(queue);
+    auto run = [&](auto t) {
+      using T = decltype(t);
+      const T *gp = static_cast<const T *>(gate);
+      const T *upp = static_cast<const T *>(up);
+      q.parallel_for(sycl::range<2>(size_t(rows), size_t(inter)), [=](sycl::id<2> id) {
+        const size_t r = id[0], j = id[1];
+        const float g = static_cast<float>(gp[r * gate_stride + j]);
+        const float u = static_cast<float>(upp[r * up_stride + j]);
+        const float sig = 1.f / (1.f + sycl::exp(-g));
+        out[r * size_t(inter) + j] =
+            gate_cap * sycl::tanh(g / gate_cap) * sig * up_cap * sycl::tanh(u / up_cap);
+      });
+    };
+    if (dtype == 0) {
+      run(float{});
+    } else if (dtype == 1) {
+      run(sycl::half{});
+    } else {
+      return 2;
+    }
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[crane sycl] %s: %s\n", __func__, e.what());

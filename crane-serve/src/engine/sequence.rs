@@ -55,6 +55,11 @@ pub struct Sequence {
     /// Non-zero only while a long prompt is paused between chunks; the
     /// engine resets it when it evicts the sequence.
     pub prefill_pos: usize,
+    /// After a speculative decode step: the model's caches cover only
+    /// `tokens[..n]`, and the tokens after it are fed again next step (see
+    /// `ModelBackend::speculative_step`). `None` in plain decoding, where the
+    /// caches cover everything but the newest token.
+    pub spec_cache_len: Option<usize>,
 
     // ── KV cache (one entry per transformer layer) ──
     /// Saved KV caches when this sequence is not the one loaded in the model.
@@ -229,7 +234,8 @@ impl Sequence {
         if self.status == SequenceStatus::Waiting {
             self.cached_prefix_len + self.prefill_pos
         } else {
-            self.tokens.len().saturating_sub(1)
+            self.spec_cache_len
+                .unwrap_or_else(|| self.tokens.len().saturating_sub(1))
         }
     }
 
@@ -241,9 +247,23 @@ impl Sequence {
             // plus any output kept across an eviction).
             &self.tokens[self.cached_prefix_len + self.prefill_pos..]
         } else {
-            // Decode: feed only the last generated token.
-            &self.tokens[self.tokens.len() - 1..]
+            // Decode: feed the last generated token, or every token after
+            // what a speculative step left in the caches.
+            &self.tokens[self.start_pos()..]
         }
+    }
+
+    /// Whether sampling is plain argmax over the model's logits: no
+    /// temperature, no penalties, no grammar. Only then may a backend pick
+    /// tokens itself (speculative decoding).
+    #[must_use]
+    pub fn is_plain_greedy(&self) -> bool {
+        // Penalties are compared against their exact "disabled" sentinels.
+        #[allow(clippy::float_cmp)]
+        let no_penalties = self.repetition_penalty == 1.0
+            && self.frequency_penalty == 0.0
+            && self.presence_penalty == 0.0;
+        self.temperature.is_some_and(|t| t <= 0.0) && no_penalties && self.grammar.is_none()
     }
 
     /// Finish reason string for the `OpenAI` response.
@@ -342,6 +362,7 @@ mod tests {
         Sequence {
             cached_prefix_len: 0,
             prefill_pos: 0,
+            spec_cache_len: None,
             prefill_us: 0,
             id: "test-seq".into(),
             status,
@@ -429,6 +450,33 @@ mod tests {
     fn num_generated_with_tokens() {
         let seq = make_seq(&[1, 2, 3], &[10, 11, 12], 10, 0, SequenceStatus::Running);
         assert_eq!(seq.num_generated(), 3);
+    }
+
+    /// After a speculative step the caches cover only `spec_cache_len`
+    /// tokens: decode resumes there and re-feeds the rest.
+    #[test]
+    fn speculative_cache_position() {
+        let mut seq = make_seq(&[1, 2, 3], &[10, 11, 12], 100, 999, SequenceStatus::Running);
+        assert_eq!(seq.start_pos(), 5);
+        assert_eq!(seq.next_input_ids(), &[12]);
+        seq.spec_cache_len = Some(4);
+        assert_eq!(seq.start_pos(), 4);
+        assert_eq!(seq.next_input_ids(), &[11, 12]);
+    }
+
+    #[test]
+    fn plain_greedy_needs_zero_temperature_and_no_penalties() {
+        let mut seq = make_seq(&[1], &[2], 100, 999, SequenceStatus::Running);
+        seq.temperature = Some(0.0);
+        seq.repetition_penalty = 1.0;
+        seq.frequency_penalty = 0.0;
+        seq.presence_penalty = 0.0;
+        assert!(seq.is_plain_greedy());
+        seq.repetition_penalty = 1.05;
+        assert!(!seq.is_plain_greedy());
+        seq.repetition_penalty = 1.0;
+        seq.temperature = Some(0.7);
+        assert!(!seq.is_plain_greedy());
     }
 
     #[test]

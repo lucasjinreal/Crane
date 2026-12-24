@@ -12,8 +12,8 @@ use serde::Deserialize;
 use std::path::Path;
 
 use super::backend::{
-    ExpertPromotionPolicy, Gemma4Backend, HunyuanBackend, Minicpm5Backend, ModelBackend,
-    Qwen3_5Backend, Qwen3Backend, Qwen4ExpBackend, Qwen25Backend,
+    ExpertPromotionPolicy, Gemma4Backend, HunyuanBackend, Inkling2Backend, Minicpm5Backend,
+    ModelBackend, Qwen3_5Backend, Qwen3Backend, Qwen4ExpBackend, Qwen25Backend,
 };
 use crate::chat_template::{AutoChatTemplate, ChatTemplateProcessor, HunyuanChatTemplate};
 
@@ -37,6 +37,8 @@ pub enum ModelType {
     Qwen3_5VL,
     /// Qwen4-Exp (e.g. Qwen3.8-Flash-Next); GGUF only.
     Qwen4Exp,
+    /// Inkling 2 (`inkling2_loop`, Inkling-2-Mini); GGUF only.
+    Inkling2,
     Qwen3TTS,
     VoxtralTTS,
     Kokoro,
@@ -81,6 +83,7 @@ impl ModelType {
             | "qwen38_vl" => Self::Qwen3_5VL,
             "qwen4_exp" | "qwen4exp" | "qwen4-exp" | "qwen4" => Self::Qwen4Exp,
             "qwen3_tts" | "qwen3tts" | "qwen3-tts" | "tts" => Self::Qwen3TTS,
+            "inkling2" | "inkling2_loop" | "inkling-2" | "inkling_2" => Self::Inkling2,
             "voxtral_tts" | "voxtral-tts" | "voxtral" | "voxtral_4b" => Self::VoxtralTTS,
             "kokoro" | "kokoro_tts" | "kokoro-tts" | "kokoro-82m" => Self::Kokoro,
             "voxcpm2" | "voxcpm-2" | "voxcpm_2" | "voxcpm" => Self::VoxCpm2,
@@ -108,6 +111,7 @@ impl ModelType {
             Self::Qwen3_5 => "qwen3_5",
             Self::Qwen3_5VL => "qwen3_5_vl",
             Self::Qwen4Exp => "qwen4_exp",
+            Self::Inkling2 => "inkling2",
             Self::Qwen3TTS => "qwen3_tts",
             Self::VoxtralTTS => "voxtral_tts",
             Self::Kokoro => "kokoro_tts",
@@ -259,6 +263,7 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                 "minicpmv4_6" | "minicpmv4.6" | "minicpmv4_7" | "minicpmv4.7" => {
                     return ModelType::MinicpmV46;
                 },
+                "inkling2_loop" | "inkling2" => return ModelType::Inkling2,
                 "minicpmo" => return ModelType::MiniCpmODuplex,
                 "qwen3_tts" | "qwen3tts" => return ModelType::Qwen3TTS,
                 "qwen3_asr" | "qwen3asr" => return ModelType::Qwen3ASR,
@@ -526,6 +531,7 @@ fn detect_from_gguf_header(path: &Path) -> Option<ModelType> {
         },
         "qwen3" | "qwen3moe" => Some(ModelType::Qwen3),
         "qwen4exp" => Some(ModelType::Qwen4Exp),
+        "inkling2_loop" | "inkling2" => Some(ModelType::Inkling2),
         "qwen2" => Some(ModelType::Qwen25),
         a if a.starts_with("hunyuan") => Some(ModelType::HunyuanDense),
         // Deliberately specific (not bare "llama") — MiniCPM5 GGUF
@@ -605,6 +611,7 @@ pub fn create_backend(
     format: ModelFormat,
     quant: Option<&str>,
     promotion: Option<&ExpertPromotionPolicy>,
+    drafter: Option<&str>,
 ) -> Result<Box<dyn ModelBackend>> {
     let device = &devices.main;
     let model_type = resolve(model_type, model_path);
@@ -614,6 +621,15 @@ pub fn create_backend(
         anyhow::bail!(
             "--quant (in-situ quantization) is currently only supported for qwen3_5 models; \
              for other models use a GGUF checkpoint with --format gguf"
+        );
+    }
+
+    // Speculative decoding is opt-in (`--dspark`) and only some models have
+    // a drafter; say so rather than silently decoding plainly.
+    if drafter.is_some() && model_type != ModelType::Inkling2 {
+        tracing::warn!(
+            "--dspark is not supported for {} on this path; decoding without speculation",
+            model_type.display_name()
         );
     }
 
@@ -672,6 +688,12 @@ pub fn create_backend(
                 anyhow::bail!("qwen4_exp is only supported from GGUF (pass the first shard)");
             }
             Ok(Box::new(Qwen4ExpBackend::new(model_path, device)?))
+        },
+        ModelType::Inkling2 => {
+            if format == ModelFormat::Safetensors {
+                anyhow::bail!("inkling2 is only supported from GGUF");
+            }
+            Ok(Box::new(Inkling2Backend::new(model_path, device, drafter)?))
         },
         ModelType::PaddleOcrVl => {
             anyhow::bail!(
@@ -1413,6 +1435,31 @@ mod tests {
         );
         assert_eq!(ModelType::from_str("qwen4_exp"), ModelType::Qwen4Exp);
         assert_eq!(ModelType::Qwen4Exp.display_name(), "qwen4_exp");
+    }
+
+    /// llama.cpp names Inkling 2 Mini's architecture `inkling2_loop`.
+    #[test]
+    fn detect_inkling2_from_gguf_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Inkling-2-Mini-UD-Q4_K_M.gguf");
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend(0u64.to_le_bytes()); // tensors
+        file.extend(1u64.to_le_bytes()); // metadata
+        let key = b"general.architecture";
+        file.extend((key.len() as u64).to_le_bytes());
+        file.extend(key);
+        file.extend(8u32.to_le_bytes()); // string
+        let value = b"inkling2_loop";
+        file.extend((value.len() as u64).to_le_bytes());
+        file.extend(value);
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(
+            detect_model_type(path.to_str().unwrap()),
+            ModelType::Inkling2
+        );
+        assert_eq!(ModelType::from_str("inkling2"), ModelType::Inkling2);
+        assert_eq!(ModelType::Inkling2.display_name(), "inkling2");
     }
 
     #[test]

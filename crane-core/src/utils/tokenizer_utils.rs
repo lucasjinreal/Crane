@@ -24,20 +24,24 @@ const QWEN_PRE_TOKENIZER_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^
 ]*|\s*[
 ]+|\s+(?!\S)|\s+";
 
-/// The `Sequence[Split, ByteLevel]` pre-tokenizer Qwen checkpoints ship.
-/// `ByteLevel` here only maps bytes to its printable alphabet: the regex split
-/// is done by the `Split` stage, so `use_regex` is off, and Qwen sets
-/// `add_prefix_space: false`.
-fn qwen_pre_tokenizer() -> Result<PreTokenizerWrapper> {
+/// Inkling 2's split pattern, from the checkpoint's `tokenizer.json` (a
+/// variant of GPT-4o's `o200k` pattern: punctuation runs also take trailing
+/// slashes). llama.cpp's `inkling2` pre-tokenizer: this split, no BOS, and BPE
+/// with `ignore_merges` (a whole pre-token in the vocabulary is one token).
+const INKLING2_PRE_TOKENIZER_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// The `Sequence[Split, ByteLevel]` pre-tokenizer Qwen and Inkling 2
+/// checkpoints ship, with `pattern` as the split. `ByteLevel` here only maps
+/// bytes to its printable alphabet: the regex split is done by the `Split`
+/// stage, so `use_regex` is off, and both set `add_prefix_space: false`.
+fn split_byte_level_pre_tokenizer(pattern: &str) -> Result<PreTokenizerWrapper> {
     let split = Split::new(
-        tokenizers::pre_tokenizers::split::SplitPattern::Regex(
-            QWEN_PRE_TOKENIZER_SPLIT.to_string(),
-        ),
+        tokenizers::pre_tokenizers::split::SplitPattern::Regex(pattern.to_string()),
         SplitDelimiterBehavior::Isolated,
         false,
     )
     .map_err(anyhow::Error::msg)
-    .context("failed to build Qwen pre-tokenizer regex")?;
+    .context("failed to build the pre-tokenizer regex")?;
     let byte_level = ByteLevelPreTokenizer::new(false, false, false);
     Ok(PreTokenizerWrapper::Sequence(PreTokenizerSequence::new(
         vec![split.into(), byte_level.into()],
@@ -322,8 +326,14 @@ pub fn build_tokenizer_from_gguf(ct: &Content) -> Result<Tokenizer> {
         vocab.insert(t.clone(), i as u32);
     }
 
+    let pre = ct
+        .metadata
+        .get("tokenizer.ggml.pre")
+        .and_then(|v| v.to_string().ok().cloned())
+        .unwrap_or_default();
     let model = BPE::builder()
         .vocab_and_merges(vocab, merges)
+        .ignore_merges(pre == "inkling2")
         .build()
         .map_err(anyhow::Error::msg)
         .context("Failed to build BPE tokenizer from GGUF metadata")?;
@@ -333,13 +343,14 @@ pub fn build_tokenizer_from_gguf(ct: &Content) -> Result<Tokenizer> {
     // anything that is not plain prose: a Qwen model asked to echo
     // `/a_b/c_d.txt` answers `/a_ b/c_ d.txt`, breaking tool calls that carry
     // file paths or snake_case identifiers.
-    let pre = ct
-        .metadata
-        .get("tokenizer.ggml.pre")
-        .and_then(|v| v.to_string().ok().cloned())
-        .unwrap_or_default();
     if is_qwen_pre(&pre) {
-        tokenizer.with_pre_tokenizer(Some(qwen_pre_tokenizer()?));
+        tokenizer.with_pre_tokenizer(Some(split_byte_level_pre_tokenizer(
+            QWEN_PRE_TOKENIZER_SPLIT,
+        )?));
+    } else if pre == "inkling2" {
+        tokenizer.with_pre_tokenizer(Some(split_byte_level_pre_tokenizer(
+            INKLING2_PRE_TOKENIZER_SPLIT,
+        )?));
     } else {
         tokenizer.with_pre_tokenizer(Some(ByteLevelPreTokenizer::default()));
     }
@@ -573,7 +584,7 @@ mod pre_tokenizer_tests {
     /// which is not how any Qwen checkpoint was trained.
     #[test]
     fn qwen_pre_tokenizer_keeps_paths_and_identifiers_together() {
-        let qwen = qwen_pre_tokenizer().unwrap();
+        let qwen = split_byte_level_pre_tokenizer(QWEN_PRE_TOKENIZER_SPLIT).unwrap();
         assert_eq!(pieces(&qwen, "/a_b"), vec!["/a", "_b"]);
         assert_eq!(
             pieces(&qwen, "snake_case_name"),

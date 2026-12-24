@@ -58,6 +58,9 @@ pub struct Gguf<R: Read + Seek> {
     /// Tensors hidden from Candle's parser that nothing here can decode
     /// (ternary tensors without their Prism metadata).
     undecodable: HashSet<String>,
+    /// SYCL: `Q8_0` linears take Crane's packed kernels like the k-quants
+    /// (see [`Self::pack_q8_0_linears`]).
+    pack_q8_0: bool,
 }
 
 struct TernaryContext {
@@ -100,6 +103,7 @@ impl<R: Read + Seek> Gguf<R> {
             ternary,
             iquant,
             undecodable,
+            pack_q8_0: false,
         }
     }
 
@@ -135,6 +139,7 @@ impl<R: Read + Seek> Gguf<R> {
             ternary,
             iquant,
             undecodable: HashSet::new(),
+            pack_q8_0: false,
         })
     }
 
@@ -257,7 +262,7 @@ impl<R: Read + Seek> Gguf<R> {
             && device.is_sycl()
             && let Some(info) = self.ct.tensor_infos.get(name)
             && info.shape.rank() == 2
-            && let Some(ty) = IQuantType::from_k_quant(info.ggml_dtype)
+            && let Some(ty) = self.sycl_packed_linear_type(info.ggml_dtype)
         {
             let (rows, cols) = info.shape.dims2()?;
             let offset = info.offset;
@@ -327,7 +332,7 @@ impl<R: Read + Seek> Gguf<R> {
         // As in `linear_on`: k-quants take Crane's packed kernels on SYCL.
         if cfg!(feature = "sycl")
             && device.is_sycl()
-            && let Some(ty) = IQuantType::from_k_quant(dtype)
+            && let Some(ty) = self.sycl_packed_linear_type(dtype)
         {
             let layer = super::iquant::IQuantLinear::new(ty, bytes, rows, cols, &device)?;
             return Ok(Some(crate::ops::linear::LinearLayer::IQuant(layer)));
@@ -405,6 +410,65 @@ impl<R: Read + Seek> Gguf<R> {
         let Some(ty) = self.packed_experts_type(name, device) else {
             return Ok(None);
         };
+        self.load_packed_experts(name, ty, device).map(Some)
+    }
+
+    /// A packed `[experts, rows, cols]` `MoE` tensor kept in its encoding on
+    /// `device` whether or not a by-id kernel runs it there (elsewhere
+    /// [`IQuantExperts::forward_indexed`] decodes on the CPU), for blocks
+    /// only the by-id path implements. Takes every i-quant and
+    /// [`IQuantType::from_packed_expert_dtype`] type, `Q8_0` included.
+    ///
+    /// [`IQuantExperts::forward_indexed`]: super::iquant::IQuantExperts::forward_indexed
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tensor is missing, not 3-D, of a type no
+    /// packed kernel decodes, or reading or uploading it fails.
+    pub fn packed_experts(
+        &mut self,
+        name: &str,
+        device: &Device,
+    ) -> Result<super::iquant::IQuantExperts> {
+        let ty = if let Some(info) = self.iquant.get(name) {
+            if info.shape.len() != 3 {
+                candle_core::bail!("{name} is not a [experts, rows, cols] tensor")
+            }
+            info.ty
+        } else {
+            let info =
+                self.ct.tensor_infos.get(name).ok_or_else(|| {
+                    candle_core::Error::Msg(format!("GGUF tensor {name} not found"))
+                })?;
+            if info.shape.rank() != 3 {
+                candle_core::bail!("{name} is not a [experts, rows, cols] tensor")
+            }
+            IQuantType::from_packed_expert_dtype(info.ggml_dtype).ok_or_else(|| {
+                candle_core::Error::Msg(format!(
+                    "{name}: no packed expert kernel for {:?}",
+                    info.ggml_dtype
+                ))
+            })?
+        };
+        self.load_packed_experts(name, ty, device)
+    }
+
+    /// Whether packed experts `name` come with a per-expert output scale
+    /// (`<name minus .weight>.scale`, F32 `[experts]`, as llama.cpp writes for
+    /// NVFP4 checkpoints).
+    #[must_use]
+    pub fn has_expert_scales(&self, name: &str) -> bool {
+        name.strip_suffix(".weight")
+            .is_some_and(|base| self.contains_tensor(&format!("{base}.scale")))
+    }
+
+    /// Read `name`'s packed bytes as `ty` and attach its per-expert scale.
+    fn load_packed_experts(
+        &mut self,
+        name: &str,
+        ty: IQuantType,
+        device: &Device,
+    ) -> Result<super::iquant::IQuantExperts> {
         let (shape, packed) = if let Some((info, packed)) = self.iquant_bytes(name)? {
             ([info.shape[0], info.shape[1], info.shape[2]], packed)
         } else {
@@ -417,7 +481,18 @@ impl<R: Read + Seek> Gguf<R> {
                 self.read_tensor_data(name, offset, bytes)?,
             )
         };
-        super::iquant::IQuantExperts::new(ty, packed, shape, device).map(Some)
+        let experts = super::iquant::IQuantExperts::new(ty, packed, shape, device)?;
+        if !self.has_expert_scales(name) {
+            return Ok(experts);
+        }
+        let scale_name = format!("{}.scale", name.trim_end_matches(".weight"));
+        let scales = self
+            .dequant_tensor(&scale_name)?
+            .to_dtype(candle_core::DType::F32)?
+            .flatten_all()?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<f32>()?;
+        experts.with_scales(scales)
     }
 
     fn ternary_linear(&mut self, name: &str) -> Result<TernaryLinear> {
@@ -553,6 +628,21 @@ impl<R: Read + Seek> Gguf<R> {
         let ws = self.load_qtensor(name, &self.device.clone())?;
         let weight = ws.dequantize(&self.device)?.to_dtype(self.dtype)?;
         Ok(candle_nn::Embedding::new(weight, hidden_size))
+    }
+
+    /// On SYCL, load `Q8_0` linear layers into Crane's packed kernels as the
+    /// k-quants are, instead of Candle's `QMatMul`. Decode speed is the same,
+    /// but the packed matvec shares each decoded weight chunk across up to 16
+    /// input rows, so small batches (speculative verification) cost about
+    /// one row. Opt-in per model until other models' prefill is measured.
+    pub fn pack_q8_0_linears(&mut self, on: bool) {
+        self.pack_q8_0 = on;
+    }
+
+    /// The packed SYCL type a linear of `dtype` loads as, if any.
+    fn sycl_packed_linear_type(&self, dtype: GgmlDType) -> Option<IQuantType> {
+        IQuantType::from_k_quant(dtype)
+            .or_else(|| (self.pack_q8_0 && dtype == GgmlDType::Q8_0).then_some(IQuantType::Q8_0))
     }
 
     /// The device dequantized/loaded tensors are placed on.

@@ -87,6 +87,28 @@ pub trait ModelBackend: Send + 'static {
     /// Warm up the model with a small forward pass.
     fn warmup(&mut self);
 
+    /// Greedy speculative decoding, for backends with a drafter: feed
+    /// `input_ids` at `start_pos` as [`forward_step`](Self::forward_step)
+    /// would, and return the target's own greedy continuation (one or more
+    /// tokens) plus how many of `input_ids` the caches now hold. Tokens it
+    /// returns are not in the caches yet: the caller feeds them next time.
+    /// `None` (the default) when the backend cannot or chooses not to
+    /// speculate this step; the caller then runs a plain step.
+    ///
+    /// Only valid for plain greedy sampling (no temperature, penalties or
+    /// grammar), since the backend picks tokens by argmax itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the forward passes fail.
+    fn speculative_step(
+        &mut self,
+        _input_ids: &[u32],
+        _start_pos: usize,
+    ) -> Option<Result<SpeculativeStep>> {
+        None
+    }
+
     // ── KV cache swap (for concurrent sequence serving) ───────
 
     /// Whether this backend supports extracting and restoring KV caches.
@@ -737,6 +759,121 @@ impl ModelBackend for Qwen4ExpBackend {
 
     fn num_layers(&self) -> usize {
         self.model.inner.config().num_hidden_layers
+    }
+
+    fn max_position_embeddings(&self) -> Option<usize> {
+        Some(self.model.max_position_embeddings())
+    }
+
+    fn device(&self) -> &Device {
+        self.model.inner.device()
+    }
+
+    fn dtype(&self) -> DType {
+        self.model.inner.dtype()
+    }
+
+    fn tokenizer(&self) -> &tokenizers::Tokenizer {
+        &self.model.tokenizer.tokenizer
+    }
+
+    fn eos_token_id(&self) -> Vec<u32> {
+        self.model.eos_token_ids().to_vec()
+    }
+
+    fn warmup(&mut self) {
+        self.model.warmup();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Inkling 2 Backend
+// ─────────────────────────────────────────────────────────────
+
+/// One [`ModelBackend::speculative_step`]'s outcome.
+#[derive(Debug, Clone)]
+pub struct SpeculativeStep {
+    /// The verified greedy continuation (not in the caches yet).
+    pub tokens: Vec<u32>,
+    /// How many of the fed tokens the caches now hold.
+    pub committed: usize,
+}
+
+/// Engine wrapper around `crane_core::models::inkling2::serving::Model`
+/// (Inkling-2-Mini GGUF), with the checkpoint's `DSpark` drafter when
+/// `--dspark` names the HF checkpoint directory. Single-sequence (one set of
+/// caches per layer visit), like [`Qwen4ExpBackend`].
+pub struct Inkling2Backend {
+    pub model: crane_core::models::inkling2::serving::Model,
+}
+
+impl Inkling2Backend {
+    /// `model_path` is the GGUF; `drafter` the directory holding the
+    /// checkpoint's `config.json` and `mtp.safetensors`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model or the drafter fails to load.
+    pub fn new(model_path: &str, device: &Device, drafter: Option<&str>) -> Result<Self> {
+        let model = crane_core::models::inkling2::serving::Model::from_gguf_file(
+            Path::new(model_path),
+            device,
+            drafter.map(Path::new),
+        )?;
+        if model.has_drafter() {
+            tracing::info!("Inkling 2: DSpark speculative decoding enabled for greedy requests");
+        }
+        Ok(Self { model })
+    }
+}
+
+impl Inkling2Backend {
+    /// Log the finished sequence's speculation counters (a new sequence
+    /// starts at position 0).
+    fn log_spec_totals(&mut self) {
+        let t = self.model.take_spec_totals();
+        if t.rounds > 0 {
+            tracing::info!(
+                "DSpark: {} rounds, {:.2} tokens/round ({} drafts accepted), {:.1} tok/s in rounds; {} plain steps",
+                t.rounds,
+                t.tokens as f64 / t.rounds as f64,
+                t.accepted,
+                t.tokens as f64 / t.secs.max(1e-9),
+                t.plain_steps,
+            );
+        }
+    }
+}
+
+impl ModelBackend for Inkling2Backend {
+    fn forward_step(&mut self, input_ids: &[u32], start_pos: usize) -> Result<Tensor> {
+        if start_pos == 0 {
+            self.log_spec_totals();
+        }
+        self.model.forward_step(input_ids, start_pos)
+    }
+
+    fn speculative_step(
+        &mut self,
+        input_ids: &[u32],
+        start_pos: usize,
+    ) -> Option<Result<SpeculativeStep>> {
+        match self.model.speculative_step(input_ids, start_pos) {
+            Ok(Some(step)) => Some(Ok(SpeculativeStep {
+                tokens: step.tokens,
+                committed: step.committed,
+            })),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn clear_kv_cache(&mut self) -> Result<()> {
+        self.model.clear_kv_cache()
+    }
+
+    fn num_layers(&self) -> usize {
+        self.model.inner.config().num_layers
     }
 
     fn max_position_embeddings(&self) -> Option<usize> {

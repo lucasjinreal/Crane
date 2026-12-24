@@ -1,5 +1,5 @@
 // llama.cpp i-quant weight kernels for the Metal backend: IQ4_NL, IQ4_XS,
-// IQ2_S, IQ3_XXS, IQ3_S and Q2_0, plus the k-quants Q4_K, Q5_K and Q6_K for
+// IQ2_S, IQ3_XXS, IQ3_S, Q2_0 and NVFP4, plus the k-quants Q4_K, Q5_K and Q6_K for
 // packed MoE experts — the counterpart of
 // `kernels/sycl/quant_iq.cpp` (see `crane-core/src/quantized/iquant.rs` for
 // the block layouts). Compiled to an `MTLLibrary` at runtime by
@@ -37,10 +37,10 @@ constant int QK_K = 256;
 constant int ROWS_PER_TG = 4;  // output rows (SIMD-groups) per threadgroup
 
 // Type tags; the kernel names use `type_tag` in `ops/quant_iq/metal.rs`.
-enum { IQ4_NL = 0, IQ4_XS = 1, IQ2_S = 2, IQ3_XXS = 3, IQ3_S = 4, Q2_0 = 5, Q4_K = 6, Q5_K = 7, Q6_K = 8 };
+enum { IQ4_NL = 0, IQ4_XS = 1, IQ2_S = 2, IQ3_XXS = 3, IQ3_S = 4, Q2_0 = 5, Q4_K = 6, Q5_K = 7, Q6_K = 8, NVFP4 = 9, Q8_0 = 10 };
 
 template <int TY> inline int block_values() {
-    return TY == IQ4_NL ? 32 : TY == Q2_0 ? 64 : QK_K;
+    return (TY == IQ4_NL || TY == Q8_0) ? 32 : (TY == Q2_0 || TY == NVFP4) ? 64 : QK_K;
 }
 template <int TY> inline int block_bytes() {
     switch (TY) {
@@ -52,6 +52,8 @@ template <int TY> inline int block_bytes() {
     case Q4_K: return 2 + 2 + 12 + QK_K / 2;
     case Q5_K: return 2 + 2 + 12 + QK_K / 8 + QK_K / 2;
     case Q6_K: return QK_K / 2 + QK_K / 4 + QK_K / 16 + 2;
+    case NVFP4: return 4 + 64 / 2;
+    case Q8_0: return 2 + 32;
     default: return 2 + 64 / 4; // Q2_0
     }
 }
@@ -65,6 +67,25 @@ constant float kvalues_iq4nl[16] = {
 // Decode a little-endian f16 (2 bytes, no alignment assumed).
 inline float load_half(const device uchar *p) {
     return float(as_type<half>(ushort(ushort(p[0]) | (ushort(p[1]) << 8))));
+}
+
+// ggml `kvalues_mxfp4`: E2M1 values, doubled (the scale decode halves them).
+constant float kvalues_fp4[16] = {
+    0.f,  1.f,  2.f,  3.f,  4.f,  6.f,  8.f,  12.f,
+    0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+};
+
+// ggml `ggml_ue4m3_to_fp32`; the power of two is built from its exponent
+// bits, which equals `ldexpf` exactly.
+inline float ue4m3(uchar x) {
+    if (x == 0 || x == 0x7F) {
+        return 0.f;
+    }
+    const int exp = (x >> 3) & 0xF;
+    const float man = float(x & 0x7);
+    const float raw = exp == 0 ? man * as_type<float>(uint(127 - 9) << 23)
+                               : (1.f + man / 8.f) * as_type<float>(uint(exp - 7 + 127) << 23);
+    return raw * 0.5f;
 }
 
 inline float grid_byte(ulong entry, int j) { return float((entry >> (8 * j)) & 0xff); }
@@ -83,6 +104,24 @@ template <int TY> inline void decode32(const device uchar *row, int c, thread fl
         for (int j = 0; j < 16; ++j) {
             w[j] = d * kvalues_iq4nl[blk[2 + j] & 0xf];
             w[j + 16] = d * kvalues_iq4nl[blk[2 + j] >> 4];
+        }
+    } else if (TY == Q8_0) {
+        const device uchar *blk = row + size_t(c) * block_bytes<TY>();
+        const float d = load_half(blk);
+        for (int j = 0; j < 32; ++j) {
+            w[j] = float(as_type<char>(blk[2 + j])) * d;
+        }
+    } else if (TY == NVFP4) {
+        // Chunk c is half h of block c / 2: sub-blocks 2h and 2h + 1.
+        const device uchar *blk = row + size_t(c / 2) * block_bytes<TY>();
+        const int h = c % 2;
+        for (int t = 0; t < 2; ++t) {
+            const float d = ue4m3(blk[2 * h + t]);
+            const device uchar *q = blk + 4 + 16 * h + 8 * t;
+            for (int j = 0; j < 8; ++j) {
+                w[16 * t + j] = kvalues_fp4[q[j] & 0xf] * d;
+                w[16 * t + 8 + j] = kvalues_fp4[q[j] >> 4] * d;
+            }
         }
     } else if (TY == Q2_0) {
         const device uchar *blk = row + size_t(c / 2) * block_bytes<TY>();
@@ -205,6 +244,7 @@ struct MatvecParams {
     int out_rows;
     int cols;
     int has_ids;         // 0: `ids` is unbound, every pair uses `packed` itself
+    int has_scales;      // 1: expert `e`'s output is multiplied by `scales[e]`
 };
 
 // `output[p, r] = dot(W_e[r], input[p / x_div])` for `p < pairs`, where
@@ -217,6 +257,7 @@ kernel void iq_matvec(
     const device float *input [[buffer(2)]],
     device T *output [[buffer(3)]],
     constant MatvecParams &p [[buffer(4)]],
+    const device float *scales [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -240,6 +281,9 @@ kernel void iq_matvec(
         }
     }
     acc = simd_sum(acc);
+    if (p.has_scales) {
+        acc *= scales[expert];
+    }
     if (lane == 0) {
         output[size_t(pair) * p.out_rows + row] = T(acc);
     }
@@ -252,6 +296,7 @@ struct DequantParams {
     int n_rows;
     int cols;
     int has_ids;
+    int has_scales; // 1: values of expert `e` are multiplied by `scales[e]`
 };
 
 // Decodes `n_mats` matrices of `n_rows` x `cols` into `[n_mats, n_rows,
@@ -263,6 +308,7 @@ kernel void iq_dequant(
     const device uint *ids [[buffer(1)]],
     device T *output [[buffer(2)]],
     constant DequantParams &p [[buffer(3)]],
+    const device float *scales [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]) {
     const int c = int(gid.x);
     const size_t mat_row = gid.y;
@@ -274,6 +320,12 @@ kernel void iq_dequant(
     const size_t expert = p.has_ids ? size_t(ids[m]) : 0;
     float w[32];
     decode32<TY>(packed + expert * p.expert_stride + row * row_bytes<TY>(p.cols), c, w);
+    if (p.has_scales) {
+        const float s = scales[expert];
+        for (int j = 0; j < 32; ++j) {
+            w[j] *= s;
+        }
+    }
     device T *out = output + mat_row * size_t(p.cols) + 32 * size_t(c);
     for (int j = 0; j < 32; ++j) {
         out[j] = T(w[j]);
@@ -283,10 +335,10 @@ kernel void iq_dequant(
 #define IQ_KERNELS(TY, NAME, T, TNAME)                                                     \
     template [[host_name("matvec_" NAME "_" TNAME)]] kernel void iq_matvec<TY, T>(          \
         const device uchar *, const device uint *, const device float *, device T *,       \
-        constant MatvecParams &, uint2, uint, uint);                                       \
+        constant MatvecParams &, const device float *, uint2, uint, uint);                 \
     template [[host_name("dequant_" NAME "_" TNAME)]] kernel void iq_dequant<TY, T>(        \
         const device uchar *, const device uint *, device T *, constant DequantParams &,   \
-        uint2);
+        const device float *, uint2);
 
 #define IQ_ALL_TYPES(T, TNAME)                 \
     IQ_KERNELS(IQ4_NL, "iq4_nl", T, TNAME)     \
@@ -297,7 +349,9 @@ kernel void iq_dequant(
     IQ_KERNELS(Q2_0, "q2_0", T, TNAME)         \
     IQ_KERNELS(Q4_K, "q4_k", T, TNAME)         \
     IQ_KERNELS(Q5_K, "q5_k", T, TNAME)         \
-    IQ_KERNELS(Q6_K, "q6_k", T, TNAME)
+    IQ_KERNELS(Q6_K, "q6_k", T, TNAME)         \
+    IQ_KERNELS(NVFP4, "nvfp4", T, TNAME)       \
+    IQ_KERNELS(Q8_0, "q8_0", T, TNAME)
 
 IQ_ALL_TYPES(float, "f32")
 IQ_ALL_TYPES(half, "f16")

@@ -38,6 +38,7 @@ struct MatvecParams {
     out_rows: i32,
     cols: i32,
     has_ids: i32,
+    has_scales: i32,
 }
 
 /// `DequantParams` in the kernel.
@@ -48,6 +49,19 @@ struct DequantParams {
     n_rows: i32,
     cols: i32,
     has_ids: i32,
+    has_scales: i32,
+}
+
+/// `scales` as a contiguous `F32 [experts]` vector.
+fn checked_scales(scales: Option<&Tensor>) -> Result<Option<Tensor>> {
+    scales
+        .map(|t| {
+            if t.dtype() != DType::F32 || t.rank() != 1 {
+                candle_core::bail!("expert scales must be F32 [experts]")
+            }
+            t.contiguous()
+        })
+        .transpose()
 }
 
 /// The type part of the kernel names (`IQ_ALL_TYPES` in `quant_iq.metal`).
@@ -62,6 +76,8 @@ fn type_tag(ty: IQuantType) -> &'static str {
         IQuantType::Q4K => "q4_k",
         IQuantType::Q5K => "q5_k",
         IQuantType::Q6K => "q6_k",
+        IQuantType::Nvfp4 => "nvfp4",
+        IQuantType::Q8_0 => "q8_0",
     }
 }
 
@@ -111,6 +127,7 @@ pub fn matvec(
         packed,
         ty,
         None,
+        None,
         1,
         rows,
         output_rows,
@@ -140,6 +157,7 @@ pub fn matvec_indexed(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     x_div: usize,
     output_rows: usize,
     cols: usize,
@@ -155,6 +173,7 @@ pub fn matvec_indexed(
         packed,
         ty,
         Some(&ids),
+        scales,
         x_div,
         pairs,
         output_rows,
@@ -169,6 +188,7 @@ fn launch_matvec(
     packed: &Tensor,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     x_div: usize,
     pairs: usize,
     output_rows: usize,
@@ -189,7 +209,10 @@ fn launch_matvec(
         out_rows: to_i32(output_rows, "matvec output rows")?,
         cols: to_i32(cols, "matvec cols")?,
         has_ids: i32::from(ids.is_some()),
+        has_scales: i32::from(scales.is_some()),
     };
+    let scales = checked_scales(scales)?;
+    let scales_storage = scales.as_ref().map(Tensor::storage_and_layout);
 
     // Activations are F32 in the kernel (matches the SYCL path).
     let input = input.to_dtype(DType::F32)?.contiguous()?;
@@ -217,6 +240,14 @@ fn launch_matvec(
         enc.set_input_buffer(2, Some(input_buf), input_offset);
         enc.set_output_buffer(3, Some(&out_buf), 0);
         enc.set_bytes(4, &params);
+        match (&scales_storage, &scales) {
+            (Some((storage, _)), Some(scales)) => {
+                let (buf, offset) = buffer(storage, scales, 0, "expert scales")?;
+                enc.set_input_buffer(5, Some(buf), offset);
+            },
+            // Unread without scales; any valid buffer will do.
+            _ => enc.set_input_buffer(5, Some(packed_buf), packed_offset),
+        }
         enc.dispatch_thread_groups(
             MTLSize {
                 width: output_rows.div_ceil(ROWS_PER_TG),
@@ -233,6 +264,7 @@ fn launch_matvec(
     drop(input_storage);
     drop(packed_storage);
     drop(ids_storage);
+    drop(scales_storage);
 
     Ok(metal_util::wrap(
         &dev,
@@ -264,6 +296,7 @@ pub fn dequantize(
         row_start * row_bytes,
         ty,
         None,
+        None,
         1,
         n_rows,
         cols,
@@ -284,12 +317,13 @@ pub fn dequantize_experts(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     rows: usize,
     cols: usize,
     dtype: DType,
 ) -> Result<Tensor> {
     let n = ids.elem_count();
-    launch_dequant(packed, 0, ty, Some(ids), n, rows, cols, dtype)?.reshape((n, rows, cols))
+    launch_dequant(packed, 0, ty, Some(ids), scales, n, rows, cols, dtype)?.reshape((n, rows, cols))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +332,7 @@ fn launch_dequant(
     byte_offset: usize,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     n_mats: usize,
     n_rows: usize,
     cols: usize,
@@ -316,7 +351,10 @@ fn launch_dequant(
         n_rows: to_i32(n_rows, "dequantize rows")?,
         cols: to_i32(cols, "dequantize cols")?,
         has_ids: i32::from(ids.is_some()),
+        has_scales: i32::from(scales.is_some()),
     };
+    let scales = checked_scales(scales)?;
+    let scales_storage = scales.as_ref().map(Tensor::storage_and_layout);
 
     let (packed_storage, _) = packed.storage_and_layout();
     let (packed_buf, packed_offset) =
@@ -340,6 +378,13 @@ fn launch_dequant(
         }
         enc.set_output_buffer(2, Some(&out_buf), 0);
         enc.set_bytes(3, &params);
+        match (&scales_storage, &scales) {
+            (Some((storage, _)), Some(scales)) => {
+                let (buf, offset) = buffer(storage, scales, 0, "expert scales")?;
+                enc.set_input_buffer(4, Some(buf), offset);
+            },
+            _ => enc.set_input_buffer(4, Some(packed_buf), packed_offset),
+        }
         enc.dispatch_threads(
             MTLSize {
                 width: cols / 32,
@@ -355,6 +400,7 @@ fn launch_dequant(
     }
     drop(packed_storage);
     drop(ids_storage);
+    drop(scales_storage);
 
     Ok(metal_util::wrap(&dev, out_buf, out_el, dtype))
 }

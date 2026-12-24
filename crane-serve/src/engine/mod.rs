@@ -36,6 +36,7 @@ pub mod backend;
 pub mod grammar;
 pub(crate) mod memory;
 pub mod model_factory;
+pub mod protocol;
 pub mod sampling;
 pub mod scheduler;
 pub mod sequence;
@@ -61,6 +62,7 @@ use backend::ModelBackend;
 use crane_core::device::{format_budget, query_gpu_memory};
 use crane_core::utils::token_output_stream::TokenOutputStream;
 use memory::{floor_kv_budget, raw_kv_budget};
+use protocol::{OutputProtocol, ProtocolState};
 use sampling::SamplingBuffers;
 use scheduler::{Scheduler, SchedulerOutput};
 use sequence::{Sequence, SequenceStatus};
@@ -186,6 +188,10 @@ pub struct InferenceEngine {
     model: Box<dyn ModelBackend>,
     sequences: HashMap<String, Sequence>,
     token_streams: HashMap<String, TokenOutputStream>,
+    /// The model's special-token output protocol, if it has one (Inkling 2),
+    /// and each sequence's place in it (see [`protocol`]).
+    protocol: Option<OutputProtocol>,
+    protocol_states: HashMap<String, ProtocolState>,
     /// Tokens whose state the model currently holds; see [`PrefixCache`].
     prefix_cache: PrefixCache,
     /// Prefill requests that reused cached state, and tokens so skipped.
@@ -269,10 +275,18 @@ impl InferenceEngine {
             table
         });
         let stats = Arc::new(EngineStats::new());
+        let protocol = OutputProtocol::for_tokenizer(model.tokenizer());
+        if protocol.is_some() {
+            info!(
+                "Model output uses a special-token protocol; translating it for the response parsers"
+            );
+        }
         let engine = Self {
             model,
             sequences: HashMap::new(),
             token_streams: HashMap::new(),
+            protocol,
+            protocol_states: HashMap::new(),
             prefix_cache: PrefixCache::default(),
             prefix_hits: 0,
             prefix_misses: 0,
@@ -761,6 +775,8 @@ impl InferenceEngine {
                 seq.kv_caches = vec![None; self.num_layers];
                 seq.status = SequenceStatus::Waiting;
                 seq.prefill_pos = 0;
+                seq.spec_cache_len = None;
+                seq.spec_cache_len = None;
                 seq.prefill_us = 0;
             }
 
@@ -919,6 +935,7 @@ impl InferenceEngine {
         let seq = Sequence {
             cached_prefix_len: 0,
             prefill_pos: 0,
+            spec_cache_len: None,
             prefill_us: 0,
             id: req.id.clone(),
             status: SequenceStatus::Waiting,
@@ -952,6 +969,10 @@ impl InferenceEngine {
         let stream = TokenOutputStream::new(tokenizer);
         self.sequences.insert(req.id.clone(), seq);
         self.token_streams.insert(req.id.clone(), stream);
+        if self.protocol.is_some() {
+            self.protocol_states
+                .insert(req.id.clone(), ProtocolState::default());
+        }
         self.scheduler.add(req.id);
     }
 
@@ -1022,6 +1043,7 @@ impl InferenceEngine {
             .and_then(|id| self.sequences.get_mut(id))
         {
             seq.prefill_pos = 0;
+            seq.spec_cache_len = None;
             seq.prefill_us = 0;
         }
     }
@@ -1728,6 +1750,68 @@ impl InferenceEngine {
                     (seq.next_input_ids().to_vec(), seq.start_pos())
                 };
 
+                // Greedy requests may take a speculative step: the backend
+                // verifies several tokens at once and returns the target's
+                // own greedy continuation.
+                let spec = if self
+                    .sequences
+                    .get(seq_id)
+                    .is_some_and(Sequence::is_plain_greedy)
+                {
+                    self.model.speculative_step(&input_ids, start_pos)
+                } else {
+                    None
+                };
+                if let Some(result) = spec {
+                    let step = match result {
+                        Ok(step) => step,
+                        Err(e) => {
+                            self.send_error(seq_id, &format!("Speculative decode failed: {e}"));
+                            break;
+                        },
+                    };
+                    self.stats
+                        .total_decode_forwards
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Some(seq) = self.sequences.get_mut(seq_id) {
+                        // The returned tokens are fed again next step.
+                        seq.spec_cache_len = Some(start_pos + step.committed);
+                    }
+                    let mut finished = false;
+                    for token in step.tokens {
+                        if let Some(seq) = self.sequences.get_mut(seq_id) {
+                            seq.tokens.push(token);
+                        }
+                        total_tokens += 1;
+                        self.stats
+                            .total_decode_steps
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.accumulate_token(seq_id, token);
+                        if self.sequences.get(seq_id).is_none_or(Sequence::should_stop) {
+                            self.finish_sequence(seq_id);
+                            finished = true;
+                            break;
+                        }
+                    }
+                    if finished {
+                        break;
+                    }
+                    if self
+                        .sequences
+                        .get(seq_id)
+                        .is_none_or(|s| s.response_tx.is_closed())
+                    {
+                        warn!(id = %seq_id, "Client disconnected mid-decode");
+                        self.stats
+                            .cancelled_requests
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.cleanup_sequence(seq_id);
+                        break;
+                    }
+                    self.flush_pending_text(seq_id);
+                    continue;
+                }
+
                 let logits = match self.model.forward_step(&input_ids, start_pos) {
                     Ok(l) => l,
                     Err(e) => {
@@ -1735,6 +1819,10 @@ impl InferenceEngine {
                         break;
                     },
                 };
+                if let Some(seq) = self.sequences.get_mut(seq_id) {
+                    // A plain step caches everything it was fed.
+                    seq.spec_cache_len = None;
+                }
 
                 self.stats
                     .total_decode_forwards
@@ -1898,18 +1986,44 @@ impl InferenceEngine {
     /// via `flush_pending_text`, once it's confirmed the buffered text isn't
     /// part of a stop-sequence match still in progress.
     fn accumulate_token(&mut self, seq_id: &str, token_id: u32) {
-        let text = if let Some(stream) = self.token_streams.get_mut(seq_id) {
-            match stream.next_token(token_id) {
+        let marker = self.protocol.as_ref().and_then(|p| p.marker(token_id));
+        let text = if let Some(marker) = marker {
+            // A protocol marker: flush the text decoded so far, restart the
+            // stream after the marker, and emit the marker's translation.
+            let mut text = String::new();
+            if let Some(stream) = self.token_streams.get_mut(seq_id) {
+                if let Ok(Some(rest)) = stream.decode_rest() {
+                    text = rest;
+                }
+                stream.clear();
+            }
+            match self.protocol_states.get_mut(seq_id) {
+                Some(state) => {
+                    let mut out = state.text(&text);
+                    out.push_str(&state.marker(marker));
+                    out
+                },
+                None => text,
+            }
+        } else if let Some(stream) = self.token_streams.get_mut(seq_id) {
+            let raw = match stream.next_token(token_id) {
                 Ok(Some(t)) => t,
                 Ok(None) => return,
                 Err(e) => {
                     warn!(id = %seq_id, "Token decode error: {e}");
                     return;
                 },
+            };
+            match self.protocol_states.get_mut(seq_id) {
+                Some(state) => state.text(&raw),
+                None => raw,
             }
         } else {
             return;
         };
+        if text.is_empty() {
+            return;
+        }
 
         if let Some(seq) = self.sequences.get_mut(seq_id) {
             seq.unsent_text.push_str(&text);
@@ -2012,7 +2126,13 @@ impl InferenceEngine {
                 .get_mut(seq_id)
                 .and_then(|s| s.decode_rest().ok().flatten())
             {
-                remaining.push_str(&rest);
+                match self.protocol_states.get_mut(seq_id) {
+                    Some(state) => remaining.push_str(&state.text(&rest)),
+                    None => remaining.push_str(&rest),
+                }
+            }
+            if let Some(state) = self.protocol_states.get_mut(seq_id) {
+                remaining.push_str(&state.finish());
             }
             remaining
         };
@@ -2032,11 +2152,14 @@ impl InferenceEngine {
         if let Some(seq) = self.sequences.get(seq_id) {
             let generated_ids = &seq.tokens[seq.prompt_len..];
             let completion_tokens = seq.num_generated();
-            let mut full_text = self
-                .model
-                .tokenizer()
-                .decode(generated_ids, true)
-                .unwrap_or_default();
+            let mut full_text = match &self.protocol {
+                Some(protocol) => protocol.render(generated_ids, self.model.tokenizer()),
+                None => self
+                    .model
+                    .tokenizer()
+                    .decode(generated_ids, true)
+                    .unwrap_or_default(),
+            };
 
             if stopped_by_stop_sequence {
                 if let Some(pos) = full_text.rfind(seq.unsent_text.as_str()) {
@@ -2134,6 +2257,7 @@ impl InferenceEngine {
 
         self.sequences.remove(seq_id);
         self.token_streams.remove(seq_id);
+        self.protocol_states.remove(seq_id);
         self.scheduler.remove(seq_id);
 
         if self.active_seq_id.as_deref() == Some(seq_id) {

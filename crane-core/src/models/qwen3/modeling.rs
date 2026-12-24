@@ -173,6 +173,8 @@ impl Config {
             moe_intermediate_size: self.moe_intermediate_size?,
             norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
             decoder_sparse_step: self.decoder_sparse_step,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         })
     }
 }

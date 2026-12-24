@@ -117,6 +117,8 @@ fn type_tag(ty: IQuantType) -> &'static str {
         IQuantType::Q4K => "q4_k",
         IQuantType::Q5K => "q5_k",
         IQuantType::Q6K => "q6_k",
+        IQuantType::Nvfp4 => "nvfp4",
+        IQuantType::Q8_0 => "q8_0",
     }
 }
 
@@ -181,6 +183,7 @@ pub fn matvec(
                 input,
                 packed,
                 ty,
+                None,
                 None,
                 1,
                 rows,
@@ -323,6 +326,7 @@ pub fn dequantize(
             row_start * row_bytes,
             ty,
             None,
+            None,
             1,
             n_rows,
             cols,
@@ -375,6 +379,7 @@ fn launch_generic_matvec(
     packed: &Tensor,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     x_div: usize,
     pairs: usize,
     output_rows: usize,
@@ -408,6 +413,35 @@ fn launch_generic_matvec(
         (None, Some(d)) => d.as_ptr(),
         (None, None) => unreachable!("one of ids_guard/dummy is always Some"),
     };
+    // Per-expert output scales; a placeholder the kernel never reads
+    // (`has_scales = 0`) without them.
+    let scales = scales
+        .map(|t| {
+            if t.dtype() != DType::F32 || t.rank() != 1 {
+                bail!("expert scales must be F32 [experts]")
+            }
+            t.contiguous()
+        })
+        .transpose()?;
+    let scales_guard = scales
+        .as_ref()
+        .map(|t| -> Result<_> {
+            let (s, l) = t.storage_and_layout();
+            let ptr = rocm::device_ptr(&s, l, DType::F32, "expert scales")?;
+            Ok((s, ptr))
+        })
+        .transpose()?;
+    let scales_dummy = if scales.is_none() {
+        Some(dev.alloc_zeros::<f32>(1)?)
+    } else {
+        None
+    };
+    let scales_ptr = match (&scales_guard, &scales_dummy) {
+        (Some((_, ptr)), _) => *ptr,
+        (None, Some(d)) => d.as_ptr(),
+        (None, None) => unreachable!("one of scales_guard/scales_dummy is always Some"),
+    };
+    let has_scales = i32::from(scales.is_some());
 
     // `iq_matvec_impl` reads `blockIdx.x` as the pair and `blockIdx.y` as the
     // output-row block, matching CUDA's `(pairs, output_rows/ROWS_PER_BLOCK)`
@@ -435,10 +469,13 @@ fn launch_generic_matvec(
                 arg(&out_rows_i),
                 arg(&cols_i),
                 arg(&has_ids),
+                arg(&scales_ptr),
+                arg(&has_scales),
             ];
             // SAFETY: args match `matvec_<type>_<dtype>`'s (packed, ids,
-            // input, out, expert_stride, x_div, output_rows, cols, has_ids)
-            // signature; grid covers every (output_row, pair) above.
+            // input, out, expert_stride, x_div, output_rows, cols, has_ids,
+            // scales, has_scales) signature; grid covers every
+            // (output_row, pair) above.
             unsafe {
                 rocm::launch_2d(
                     &dev,
@@ -468,6 +505,7 @@ fn launch_generic_matvec(
     drop(input_s);
     drop(packed_s);
     drop(ids_guard);
+    drop(scales_guard);
     Ok(out)
 }
 
@@ -482,6 +520,7 @@ fn launch_generic_dequant(
     byte_offset: usize,
     ty: IQuantType,
     ids: Option<&Tensor>,
+    scales: Option<&Tensor>,
     n_mats: usize,
     n_rows: usize,
     cols: usize,
@@ -512,6 +551,35 @@ fn launch_generic_dequant(
         (None, Some(d)) => d.as_ptr(),
         (None, None) => unreachable!("one of ids_guard/dummy is always Some"),
     };
+    // Per-expert output scales; a placeholder the kernel never reads
+    // (`has_scales = 0`) without them.
+    let scales = scales
+        .map(|t| {
+            if t.dtype() != DType::F32 || t.rank() != 1 {
+                bail!("expert scales must be F32 [experts]")
+            }
+            t.contiguous()
+        })
+        .transpose()?;
+    let scales_guard = scales
+        .as_ref()
+        .map(|t| -> Result<_> {
+            let (s, l) = t.storage_and_layout();
+            let ptr = rocm::device_ptr(&s, l, DType::F32, "expert scales")?;
+            Ok((s, ptr))
+        })
+        .transpose()?;
+    let scales_dummy = if scales.is_none() {
+        Some(dev.alloc_zeros::<f32>(1)?)
+    } else {
+        None
+    };
+    let scales_ptr = match (&scales_guard, &scales_dummy) {
+        (Some((_, ptr)), _) => *ptr,
+        (None, Some(d)) => d.as_ptr(),
+        (None, None) => unreachable!("one of scales_guard/scales_dummy is always Some"),
+    };
+    let has_scales = i32::from(scales.is_some());
 
     let chunks = cols / 32;
     // `iq_dequant_impl` reads `blockIdx.x` as the mat*row index and
@@ -537,10 +605,13 @@ fn launch_generic_dequant(
                 arg(&n_rows_i),
                 arg(&cols_i),
                 arg(&has_ids),
+                arg(&scales_ptr),
+                arg(&has_scales),
             ];
             // SAFETY: args match `dequant_<type>_<dtype>`'s (packed, ids,
-            // out, expert_stride, n_mats, n_rows, cols, has_ids) signature;
-            // grid covers every (chunk, matrix*row) pair above.
+            // out, expert_stride, n_mats, n_rows, cols, has_ids, scales,
+            // has_scales) signature; grid covers every (chunk, matrix*row)
+            // pair above.
             unsafe {
                 rocm::launch_2d(
                     &dev,
@@ -569,6 +640,7 @@ fn launch_generic_dequant(
     };
     drop(packed_s);
     drop(ids_guard);
+    drop(scales_guard);
     Ok(out)
 }
 
@@ -584,12 +656,14 @@ pub fn dequantize_experts(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     rows: usize,
     cols: usize,
     dtype: DType,
 ) -> Result<Tensor> {
     let n = ids.elem_count();
-    launch_generic_dequant(packed, 0, ty, Some(ids), n, rows, cols, dtype)?.reshape((n, rows, cols))
+    launch_generic_dequant(packed, 0, ty, Some(ids), scales, n, rows, cols, dtype)?
+        .reshape((n, rows, cols))
 }
 
 /// `MoE` matmul by expert id: for each of the `ids.len()` pairs `p`, row `p`
@@ -609,6 +683,7 @@ pub fn matvec_indexed(
     packed: &Tensor,
     ty: IQuantType,
     ids: &Tensor,
+    scales: Option<&Tensor>,
     x_div: usize,
     output_rows: usize,
     cols: usize,
@@ -624,6 +699,7 @@ pub fn matvec_indexed(
         packed,
         ty,
         Some(&ids),
+        scales,
         x_div,
         pairs,
         output_rows,

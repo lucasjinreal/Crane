@@ -45,6 +45,134 @@ pub struct MoeConfig {
     /// Only used by the safetensors path; the GGUF path detects
     /// MoE-vs-dense per layer by tensor presence.
     pub decoder_sparse_step: Option<usize>,
+    /// How the router turns logits into expert choices and weights.
+    pub gating: MoeGating,
+    /// The experts' activation over their gate and up projections.
+    pub activation: MoeActivation,
+}
+
+/// How a `MoE` router turns its logits into the top-K experts and weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoeGating {
+    /// Softmax over all experts, top-K, renormalized when
+    /// [`MoeConfig::norm_topk_prob`] (Qwen).
+    Softmax,
+    /// Sigmoid scores. A per-expert bias (GGUF `exp_probs_b`, when present)
+    /// shifts the selection only; the selected unbiased scores are
+    /// normalized to sum to 1 and multiplied by `scale` (DeepSeek-V3 style;
+    /// Inkling 2 with `scale` 8).
+    SigmoidBiased { scale: f64 },
+}
+
+/// An expert's activation over its gate (`g`) and up (`u`) projections.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoeActivation {
+    /// `silu(g) * u`.
+    SwiGlu,
+    /// Soft-capped `SiLU` ("SITU", Inkling 2):
+    /// `gate_cap * tanh(g / gate_cap) * sigmoid(g) * up_cap * tanh(u / up_cap)`.
+    Situ { gate_cap: f64, up_cap: f64 },
+}
+
+impl MoeActivation {
+    /// Apply to same-shape `gate` and `up`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shapes disagree or a tensor op fails.
+    pub fn apply(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+        match *self {
+            Self::SwiGlu => crate::ops::fused_ops::swiglu::swiglu(gate, up),
+            Self::Situ { gate_cap, up_cap } => {
+                #[cfg(feature = "sycl")]
+                if let Some(out) = situ_sycl::apply(gate, up, gate_cap, up_cap)? {
+                    return Ok(out);
+                }
+                let g = gate.to_dtype(DType::F32)?;
+                let u = up.to_dtype(DType::F32)?;
+                let capped_gate = ((&g / gate_cap)?.tanh()? * gate_cap)?;
+                let capped_up = ((&u / up_cap)?.tanh()? * up_cap)?;
+                (capped_gate * candle_nn::ops::sigmoid(&g)?)? * capped_up
+            },
+        }
+    }
+}
+
+/// SITU in one SYCL kernel (`crane_situ_sycl`, `kernels/sycl/fused_ops.cpp`),
+/// reading gate and up as row-strided views of the fused gate/up output.
+#[cfg(feature = "sycl")]
+mod situ_sycl {
+    use std::ffi::c_void;
+
+    use candle_core::{DType, Result, Tensor};
+
+    use crate::ops::sycl_util::{Output, check, int, ptr, queue};
+
+    unsafe extern "C" {
+        fn crane_situ_sycl(
+            queue: *mut c_void,
+            dtype: i32,
+            gate: *const c_void,
+            gate_stride: usize,
+            up: *const c_void,
+            up_stride: usize,
+            out: *mut c_void,
+            rows: i32,
+            inter: i32,
+            gate_cap: f32,
+            up_cap: f32,
+        ) -> i32;
+    }
+
+    /// Row stride of a 2-D view with contiguous rows.
+    fn row_stride(t: &Tensor) -> Option<usize> {
+        let (rows, cols) = t.dims2().ok()?;
+        let stride = t.layout().stride();
+        (cols <= 1 || stride[1] == 1).then_some(if rows <= 1 { cols } else { stride[0] })
+    }
+
+    /// `None` where the kernel does not apply (other device or dtype, or
+    /// shapes it does not take); the caller runs the candle chain.
+    pub fn apply(gate: &Tensor, up: &Tensor, gate_cap: f64, up_cap: f64) -> Result<Option<Tensor>> {
+        if !gate.device().is_sycl() || gate.dtype() != up.dtype() || gate.dims() != up.dims() {
+            return Ok(None);
+        }
+        let tag = match gate.dtype() {
+            DType::F32 => 0,
+            DType::F16 => 1,
+            _ => return Ok(None),
+        };
+        let (Some(gs), Some(us)) = (row_stride(gate), row_stride(up)) else {
+            return Ok(None);
+        };
+        let (rows, inter) = gate.dims2()?;
+        let out = Output::new(gate, (rows, inter), DType::F32)?;
+        let status = unsafe {
+            crane_situ_sycl(
+                queue(gate)?,
+                tag,
+                ptr(gate)?,
+                gs,
+                ptr(up)?,
+                us,
+                out.ptr(),
+                int(rows)?,
+                int(inter)?,
+                gate_cap as f32,
+                up_cap as f32,
+            )
+        };
+        check("SITU activation", status)?;
+        Ok(Some(out.into_tensor(gate)?))
+    }
+}
+
+impl MoeConfig {
+    /// Whether this config needs the packed by-id expert path
+    /// ([`PackedIQuantExperts`]), the only one implementing it.
+    fn needs_packed_experts(&self) -> bool {
+        self.gating != MoeGating::Softmax || self.activation != MoeActivation::SwiGlu
+    }
 }
 
 /// A single Mixture-of-Experts feed-forward expert.
@@ -321,6 +449,10 @@ pub struct SparseMoeBlock {
     experts: Vec<MoeExpert>,
     num_experts_per_tok: usize,
     norm_topk_prob: bool,
+    gating: MoeGating,
+    /// Per-expert selection bias of [`MoeGating::SigmoidBiased`], `F32
+    /// [experts]` on the router's device.
+    selection_bias: Option<Tensor>,
     expert_device: Device,
     /// Packed `(num_experts, 2 * moe_intermediate, hidden)` fused gate+up
     /// projection weights, for either the GPU `indexed_moe_forward` fused
@@ -356,9 +488,20 @@ pub struct SparseMoeBlock {
 /// projection. Loaded instead of re-quantizing or slicing per expert when the
 /// device has by-id kernels for all three types.
 pub struct PackedIQuantExperts {
-    gate: IQuantExperts,
-    up: IQuantExperts,
+    gate_up: PackedGateUp,
     down: IQuantExperts,
+    activation: MoeActivation,
+}
+
+/// Gate and up projections of [`PackedIQuantExperts`].
+enum PackedGateUp {
+    Split {
+        gate: IQuantExperts,
+        up: IQuantExperts,
+    },
+    /// One `[experts, 2 * inter, hidden]` tensor, gate rows first (GGUF
+    /// `ffn_gate_up_exps`): one matvec for both.
+    Fused(IQuantExperts),
 }
 
 impl PackedIQuantExperts {
@@ -383,13 +526,116 @@ impl PackedIQuantExperts {
                 up.rows()
             );
         }
-        Ok(Self { gate, up, down })
+        Ok(Self {
+            gate_up: PackedGateUp::Split { gate, up },
+            down,
+            activation: MoeActivation::SwiGlu,
+        })
+    }
+
+    /// Experts with one fused `[experts, 2 * inter, hidden]` gate/up tensor
+    /// (gate rows first).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the projections disagree in expert count, or
+    /// `gate_up` does not have an even number of rows.
+    pub fn new_fused(gate_up: IQuantExperts, down: IQuantExperts) -> Result<Self> {
+        if down.experts() != gate_up.experts() {
+            candle_core::bail!(
+                "packed experts disagree in count: gate_up {}, down {}",
+                gate_up.experts(),
+                down.experts()
+            );
+        }
+        if !gate_up.rows().is_multiple_of(2) {
+            candle_core::bail!("fused gate_up experts have odd rows {}", gate_up.rows());
+        }
+        Ok(Self {
+            gate_up: PackedGateUp::Fused(gate_up),
+            down,
+            activation: MoeActivation::SwiGlu,
+        })
+    }
+
+    /// Use `activation` over gate and up instead of `SwiGLU`.
+    #[must_use]
+    pub fn with_activation(mut self, activation: MoeActivation) -> Self {
+        self.activation = activation;
+        self
     }
 
     /// Total raw packed byte size across the gate, up and down projections.
     fn packed_byte_size(&self) -> u64 {
-        (self.gate.packed_byte_size() + self.up.packed_byte_size() + self.down.packed_byte_size())
-            as u64
+        let gate_up = match &self.gate_up {
+            PackedGateUp::Split { gate, up } => gate.packed_byte_size() + up.packed_byte_size(),
+            PackedGateUp::Fused(gate_up) => gate_up.packed_byte_size(),
+        };
+        (gate_up + self.down.packed_byte_size()) as u64
+    }
+
+    /// The gate/up projections over the plan (see [`Self::forward`]).
+    #[cfg(any(
+        feature = "cuda",
+        feature = "sycl",
+        feature = "metal",
+        feature = "rocm"
+    ))]
+    fn gate_up_planned(
+        &self,
+        xs_f32: &Tensor,
+        plan: &crate::ops::quant_iq::GemmPlan,
+        top_k: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        use crate::ops::quant_iq::PlanLayout;
+        let layout = PlanLayout::Rows(top_k);
+        match &self.gate_up {
+            PackedGateUp::Split { gate, up } => {
+                let [gate, up]: [Tensor; 2] =
+                    IQuantExperts::forward_planned(&[gate, up], xs_f32, plan, layout)?
+                        .try_into()
+                        .map_err(|_| {
+                            candle_core::Error::Msg("expected gate and up outputs".into())
+                        })?;
+                Ok((gate, up))
+            },
+            PackedGateUp::Fused(gate_up) => {
+                let mut out = IQuantExperts::forward_planned(&[gate_up], xs_f32, plan, layout)?;
+                split_gate_up(&out.remove(0))
+            },
+        }
+    }
+
+    /// The gate/up projections by expert id (see [`Self::forward`]).
+    fn gate_up_indexed(
+        &self,
+        xs_f32: &Tensor,
+        ids: &Tensor,
+        top_k: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        match &self.gate_up {
+            PackedGateUp::Split { gate, up } => Ok((
+                gate.forward_indexed(xs_f32, ids, top_k)?,
+                up.forward_indexed(xs_f32, ids, top_k)?,
+            )),
+            PackedGateUp::Fused(gate_up) => {
+                split_gate_up(&gate_up.forward_indexed(xs_f32, ids, top_k)?)
+            },
+        }
+    }
+
+    /// The first expert projection, for the batched-GEMM plan.
+    #[cfg(any(
+        feature = "cuda",
+        feature = "sycl",
+        feature = "metal",
+        feature = "rocm"
+    ))]
+    fn first(&self) -> &IQuantExperts {
+        match &self.gate_up {
+            PackedGateUp::Split { gate, .. } => gate,
+            PackedGateUp::Fused(gate_up) => gate_up,
+        }
     }
 
     /// The routed experts' combined output `(tokens, hidden)` in `out_dtype`
@@ -403,7 +649,6 @@ impl PackedIQuantExperts {
         out_dtype: DType,
     ) -> Result<Tensor> {
         use crate::ops::fused_ops::moe_combine::moe_combine;
-        use crate::ops::fused_ops::swiglu::swiglu;
 
         let top_k = topk_ids.dim(1)?;
         let ids = topk_ids.flatten_all()?;
@@ -420,16 +665,9 @@ impl PackedIQuantExperts {
         {
             use crate::ops::quant_iq::PlanLayout;
             let layouts = [PlanLayout::Rows(top_k), PlanLayout::PlanOrder];
-            if let Some(plan) = self.gate.gemm_plan(&ids, &layouts)? {
-                let [gate, up]: [Tensor; 2] = IQuantExperts::forward_planned(
-                    &[&self.gate, &self.up],
-                    xs_f32,
-                    &plan,
-                    PlanLayout::Rows(top_k),
-                )?
-                .try_into()
-                .map_err(|_| candle_core::Error::Msg("expected gate and up outputs".into()))?;
-                let hidden = swiglu(&gate, &up)?;
+            if let Some(plan) = self.first().gemm_plan(&ids, &layouts)? {
+                let (gate, up) = self.gate_up_planned(xs_f32, &plan, top_k)?;
+                let hidden = self.activation.apply(&gate, &up)?;
                 let mut down = IQuantExperts::forward_planned(
                     &[&self.down],
                     &hidden,
@@ -445,12 +683,20 @@ impl PackedIQuantExperts {
             }
         }
         // Every routed expert of a token reads that token's row.
-        let gate = self.gate.forward_indexed(xs_f32, &ids, top_k)?;
-        let up = self.up.forward_indexed(xs_f32, &ids, top_k)?;
-        let hidden = swiglu(&gate, &up)?;
+        let (gate, up) = self.gate_up_indexed(xs_f32, &ids, top_k)?;
+        let hidden = self.activation.apply(&gate, &up)?;
         let down = self.down.forward_indexed(&hidden, &ids, 1)?;
         moe_combine(&down, None, topk_weights, out_dtype)
     }
+}
+
+/// Split a fused `[pairs, 2 * inter]` gate/up output (gate first).
+fn split_gate_up(gate_up: &Tensor) -> Result<(Tensor, Tensor)> {
+    let inter = gate_up.dim(1)? / 2;
+    Ok((
+        gate_up.narrow(1, 0, inter)?,
+        gate_up.narrow(1, inter, inter)?,
+    ))
 }
 
 impl SparseMoeBlock {
@@ -475,6 +721,13 @@ impl SparseMoeBlock {
         vb: VarBuilder,
         expert_device: &Device,
     ) -> Result<Self> {
+        if config.needs_packed_experts() {
+            candle_core::bail!(
+                "{:?} gating / {:?} activation are only implemented for packed GGUF experts",
+                config.gating,
+                config.activation
+            )
+        }
         let gate = linear_no_bias(hidden_size, config.num_experts, vb.pp("gate"))?;
         // Router logits are always computed in F32 (see `forward`); re-wrap the
         // weight in F32 here so a BF16/F16 checkpoint doesn't hit a dtype
@@ -508,6 +761,8 @@ impl SparseMoeBlock {
             experts,
             num_experts_per_tok: config.num_experts_per_tok,
             norm_topk_prob: config.norm_topk_prob,
+            gating: config.gating,
+            selection_bias: None,
             expert_device: expert_device.clone(),
             packed_gate_up_exps: None,
             packed_down_exps: None,
@@ -573,11 +828,38 @@ impl SparseMoeBlock {
         let gate_weight = gg
             .dequant_tensor(&format!("{prefix}.ffn_gate_inp.weight"))?
             .to_dtype(DType::F32)?;
+        let router_device = gate_weight.device().clone();
         let gate = LinearLayer::Standard(Linear::new(gate_weight, None));
+
+        let bias_name = format!("{prefix}.exp_probs_b.bias");
+        let selection_bias = if gg.contains_tensor(&bias_name) {
+            if config.gating == MoeGating::Softmax {
+                candle_core::bail!("{bias_name}: a selection bias needs sigmoid gating")
+            }
+            let bias = gg.dequant_tensor(&bias_name)?.to_dtype(DType::F32)?;
+            Some(bias.flatten_all()?.to_device(&router_device)?)
+        } else {
+            None
+        };
 
         let packed_name = format!("{prefix}.ffn_gate_exps.weight");
         let fused_packed_name = format!("{prefix}.ffn_gate_up_exps.weight");
-        let iquant_experts = Self::load_iquant_experts(gg, &prefix, expert_device)?;
+        // Per-expert output scales, sigmoid gating and non-SwiGLU
+        // activations exist only on the packed by-id path, so those blocks
+        // load there on every device (the CPU decodes in `forward_indexed`).
+        let scaled = ["gate", "up", "gate_up", "down"]
+            .iter()
+            .any(|p| gg.has_expert_scales(&format!("{prefix}.ffn_{p}_exps.weight")));
+        let iquant_experts = if config.needs_packed_experts() || scaled {
+            Some(Self::load_required_packed_experts(
+                gg,
+                &prefix,
+                expert_device,
+                config.activation,
+            )?)
+        } else {
+            Self::load_iquant_experts(gg, &prefix, expert_device)?
+        };
         let (experts, packed_gate_up_exps, packed_down_exps) = if iquant_experts.is_some() {
             (Vec::new(), None, None)
         } else if gg.contains_tensor(&packed_name) || gg.contains_tensor(&fused_packed_name) {
@@ -604,6 +886,8 @@ impl SparseMoeBlock {
             experts,
             num_experts_per_tok: config.num_experts_per_tok,
             norm_topk_prob: config.norm_topk_prob,
+            gating: config.gating,
+            selection_bias,
             expert_device: expert_device.clone(),
             packed_gate_up_exps,
             packed_down_exps,
@@ -614,6 +898,31 @@ impl SparseMoeBlock {
         block.fold_shared_gate_into_router()?;
         block.log_dispatch_decision();
         Ok(block)
+    }
+
+    /// The packed experts of a block only the by-id path implements: gate
+    /// and up from separate or one fused (`ffn_gate_up_exps`) tensor, each
+    /// with its per-expert scale when the file has one (see
+    /// [`Gguf::packed_experts`]).
+    fn load_required_packed_experts<R: Read + Seek>(
+        gg: &mut Gguf<R>,
+        prefix: &str,
+        expert_device: &Device,
+        activation: MoeActivation,
+    ) -> Result<PackedIQuantExperts> {
+        let name = |p: &str| format!("{prefix}.ffn_{p}_exps.weight");
+        let down = gg.packed_experts(&name("down"), expert_device)?;
+        let experts = if gg.contains_tensor(&name("gate_up")) {
+            PackedIQuantExperts::new_fused(
+                gg.packed_experts(&name("gate_up"), expert_device)?,
+                down,
+            )?
+        } else {
+            let gate = gg.packed_experts(&name("gate"), expert_device)?;
+            let up = gg.packed_experts(&name("up"), expert_device)?;
+            PackedIQuantExperts::new(gate, up, down)?
+        };
+        Ok(experts.with_activation(activation))
     }
 
     /// The packed gate/up/down experts as [`PackedIQuantExperts`], if all
@@ -2727,11 +3036,21 @@ impl SparseMoeBlock {
                     *shared_gate_logit = Some(logits.narrow(1, experts, 1)?);
                     logits = logits.narrow(1, 0, experts)?;
                 }
-                crate::ops::fused_ops::topk_moe::topk_moe_routing(
-                    &logits,
-                    self.num_experts_per_tok,
-                    self.norm_topk_prob,
-                )
+                match self.gating {
+                    MoeGating::Softmax => crate::ops::fused_ops::topk_moe::topk_moe_routing(
+                        &logits,
+                        self.num_experts_per_tok,
+                        self.norm_topk_prob,
+                    ),
+                    MoeGating::SigmoidBiased { scale } => {
+                        crate::ops::fused_ops::topk_moe::sigmoid_topk_routing(
+                            &logits,
+                            self.selection_bias.as_ref(),
+                            self.num_experts_per_tok,
+                            scale,
+                        )
+                    },
+                }
             })?;
 
         if let Some(packed) = &self.iquant_experts {
@@ -3930,6 +4249,8 @@ mod tests {
             moe_intermediate_size: intermediate,
             norm_topk_prob: true,
             decoder_sparse_step: None,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         }
     }
 
@@ -4077,6 +4398,8 @@ mod tests {
             moe_intermediate_size,
             norm_topk_prob,
             decoder_sparse_step: None,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         };
         SparseMoeBlock::new(&config, 0, hidden, vb, &Device::Cpu).expect("SparseMoeBlock::new")
     }
@@ -4132,6 +4455,8 @@ mod tests {
             experts: Vec::new(),
             num_experts_per_tok,
             norm_topk_prob,
+            gating: MoeGating::Softmax,
+            selection_bias: None,
             expert_device: Device::Cpu,
             packed_gate_up_exps: Some(Arc::new(
                 QTensor::quantize(&gate_up_packed, GgmlDType::F32).expect("quantize gate_up"),
@@ -4801,6 +5126,8 @@ mod tests {
             moe_intermediate_size: intermediate,
             norm_topk_prob: false,
             decoder_sparse_step: None,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         };
         let moe = SparseMoeBlock::new(&config, 0, hidden, vb, device).expect("SparseMoeBlock::new");
 
@@ -5854,6 +6181,245 @@ mod tests {
         Ok(())
     }
 
+    /// `MoeActivation::Situ` against its formula, including saturated inputs.
+    #[test]
+    fn situ_activation_matches_formula() -> Result<()> {
+        let g = [-30.0f32, -1.0, 0.0, 0.5, 3.0, 40.0];
+        let u = [100.0f32, -2.0, 1.0, 0.25, -60.0, 5.0];
+        let act = MoeActivation::Situ {
+            gate_cap: 4.0,
+            up_cap: 25.0,
+        };
+        let got = act
+            .apply(
+                &Tensor::new(&g, &Device::Cpu)?,
+                &Tensor::new(&u, &Device::Cpu)?,
+            )?
+            .to_vec1::<f32>()?;
+        for ((&g, &u), got) in g.iter().zip(&u).zip(got) {
+            let want = 4.0 * (g / 4.0).tanh() / (1.0 + (-g).exp()) * 25.0 * (u / 25.0).tanh();
+            assert!(
+                (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                "g={g} u={u}: {got} vs {want}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The SYCL SITU kernel against the candle chain, on strided views of a
+    /// fused gate/up output (as the experts produce), F32 and F16.
+    #[cfg(feature = "sycl")]
+    #[test]
+    fn sycl_situ_matches_cpu() -> Result<()> {
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        let gpu = Device::new_sycl(0)?;
+        let act = MoeActivation::Situ {
+            gate_cap: 4.0,
+            up_cap: 25.0,
+        };
+        let gate_up = Tensor::randn(0f32, 8.0, (9, 2 * 70), &Device::Cpu)?;
+        for dtype in [DType::F32, DType::F16] {
+            let gu = gate_up.to_dtype(dtype)?;
+            let want = act.apply(&gu.narrow(1, 0, 70)?, &gu.narrow(1, 70, 70)?)?;
+            let gu = gu.to_device(&gpu)?;
+            let got = act.apply(&gu.narrow(1, 0, 70)?, &gu.narrow(1, 70, 70)?)?;
+            let err = (want - got.to_device(&Device::Cpu)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(err < 1e-3, "{dtype:?}: SITU differs by {err}");
+        }
+        Ok(())
+    }
+
+    /// The safetensors path has no packed experts, so it must refuse what
+    /// only they implement rather than run plain softmax/`SwiGLU`.
+    #[test]
+    fn safetensors_moe_rejects_packed_only_options() {
+        let mut config = moe_config(4, 2, 8);
+        config.activation = MoeActivation::Situ {
+            gate_cap: 4.0,
+            up_cap: 25.0,
+        };
+        let vb = candle_nn::VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let err = SparseMoeBlock::new(&config, 0, 4, vb, &Device::Cpu)
+            .err()
+            .expect("must refuse");
+        assert!(err.to_string().contains("packed GGUF experts"), "{err}");
+    }
+
+    #[test]
+    fn inkling_style_moe_matches_reference_on_cpu() -> Result<()> {
+        inkling_style_moe_matches_reference(&Device::Cpu)
+    }
+
+    #[cfg(feature = "sycl")]
+    #[test]
+    fn sycl_inkling_style_moe_matches_reference() -> Result<()> {
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        inkling_style_moe_matches_reference(&Device::new_sycl(0)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_inkling_style_moe_matches_reference() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        inkling_style_moe_matches_reference(&device)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_inkling_style_moe_matches_reference() -> Result<()> {
+        if !candle_core::utils::metal_is_available() {
+            return Ok(());
+        }
+        inkling_style_moe_matches_reference(&Device::new_metal(0)?)
+    }
+
+    /// An Inkling 2 `MoE` layer from a synthetic GGUF (fused NVFP4 gate/up and
+    /// Q8_0 down, each with a per-expert `.scale`; `exp_probs_b`; sigmoid
+    /// gating x8; SITU) against llama.cpp's semantics recomputed here from
+    /// the CPU decoders. 3 tokens take the by-id matvec, 1100 (3300 pairs)
+    /// the batched-GEMM path on GPUs.
+    fn inkling_style_moe_matches_reference(device: &Device) -> Result<()> {
+        use crate::quantized::extended_gguf::read_content_lenient;
+        use crate::quantized::iquant::IQuantType;
+        use crate::quantized::test_util::{random_blocks, write_gguf};
+
+        let (experts, hidden, inter, top_k) = (8usize, 256usize, 64usize, 3usize);
+        let (gate_cap, up_cap, route_scale) = (4.0f32, 25.0f32, 8.0f32);
+        let gu_shape = [experts, 2 * inter, hidden];
+        let down_shape = [experts, hidden, inter];
+        let gu = random_blocks(IQuantType::Nvfp4, experts * 2 * inter * hidden / 64, 21);
+        let down = random_blocks(IQuantType::Q8_0, experts * hidden * inter / 32, 22);
+        // NVFP4 decodes to ~1e2..1e3 here, so its scale is small (as in
+        // real checkpoints); Q8_0 decodes to ~1e-1.
+        let gu_scale: Vec<f32> = (0..experts).map(|e| 2e-4 * (1.0 + e as f32)).collect();
+        let down_scale: Vec<f32> = (0..experts).map(|e| 0.5 + 0.25 * e as f32).collect();
+        let router: Vec<f32> = (0..experts * hidden)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0)
+            .collect();
+        let bias: Vec<f32> = (0..experts)
+            .map(|e| ((e * 5 % 7) as f32 - 3.0) / 20.0)
+            .collect();
+        let f32_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let bytes = write_gguf(&[
+            (
+                "blk.0.ffn_gate_inp.weight",
+                &[experts, hidden],
+                0,
+                f32_bytes(&router),
+            ),
+            ("blk.0.exp_probs_b.bias", &[experts], 0, f32_bytes(&bias)),
+            ("blk.0.ffn_gate_up_exps.weight", &gu_shape, 40, gu.clone()),
+            (
+                "blk.0.ffn_gate_up_exps.scale",
+                &[experts],
+                0,
+                f32_bytes(&gu_scale),
+            ),
+            ("blk.0.ffn_down_exps.weight", &down_shape, 8, down.clone()),
+            (
+                "blk.0.ffn_down_exps.scale",
+                &[experts],
+                0,
+                f32_bytes(&down_scale),
+            ),
+        ]);
+        let ct = read_content_lenient(&bytes)?;
+        let mut gg = Gguf::new(
+            ct,
+            std::io::Cursor::new(&bytes[..]),
+            device.clone(),
+            DType::F32,
+        );
+        let mut config = moe_config(experts, top_k, inter);
+        config.norm_topk_prob = true;
+        config.gating = MoeGating::SigmoidBiased {
+            scale: f64::from(route_scale),
+        };
+        config.activation = MoeActivation::Situ {
+            gate_cap: f64::from(gate_cap),
+            up_cap: f64::from(up_cap),
+        };
+        let block = SparseMoeBlock::new_from_gguf(&config, &mut gg, 0, device)?;
+        assert!(block.iquant_experts.is_some(), "experts must load packed");
+
+        // Reference weights: CPU decoders times the per-expert scales.
+        let dense = |ty: IQuantType, packed: &[u8], shape: [usize; 3], scale: &[f32]| {
+            let mut w = vec![0f32; shape.iter().product()];
+            ty.dequantize(packed, &mut w);
+            let per = shape[1] * shape[2];
+            for (e, chunk) in w.chunks_mut(per).enumerate() {
+                chunk.iter_mut().for_each(|v| *v *= scale[e]);
+            }
+            Tensor::from_vec(w, shape.to_vec(), &Device::Cpu)
+        };
+        let gu_w = dense(IQuantType::Nvfp4, &gu, gu_shape, &gu_scale)?;
+        let down_w = dense(IQuantType::Q8_0, &down, down_shape, &down_scale)?;
+        let router = Tensor::from_vec(router, (experts, hidden), &Device::Cpu)?;
+        let situ = |g: f32, u: f32| {
+            gate_cap * (g / gate_cap).tanh() / (1.0 + (-g).exp()) * up_cap * (u / up_cap).tanh()
+        };
+
+        for tokens in [3usize, 1100] {
+            let x = Tensor::randn(0f32, 1.0, (tokens, hidden), &Device::Cpu)?;
+            let got = block
+                .forward(&x.to_device(device)?)?
+                .to_device(&Device::Cpu)?;
+            let scores = candle_nn::ops::sigmoid(&x.matmul(&router.t()?)?)?.to_vec2::<f32>()?;
+            let mut want = Vec::new();
+            for t in 0..tokens {
+                let mut order: Vec<usize> = (0..experts).collect();
+                // Biased score descending, lower id first among equals.
+                order.sort_by(|&a, &b| {
+                    (scores[t][b] + bias[b]).total_cmp(&(scores[t][a] + bias[a]))
+                });
+                let chosen = &order[..top_k];
+                let norm: f32 = chosen.iter().map(|&e| scores[t][e]).sum();
+                let xt = x.narrow(0, t, 1)?;
+                let mut acc = vec![0f32; hidden];
+                for &e in chosen {
+                    let gu_out = xt
+                        .matmul(&gu_w.get(e)?.t()?)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let h: Vec<f32> = (0..inter)
+                        .map(|i| situ(gu_out[i], gu_out[inter + i]))
+                        .collect();
+                    let y = Tensor::from_vec(h, (1, inter), &Device::Cpu)?
+                        .matmul(&down_w.get(e)?.t()?)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let w = route_scale * scores[t][e] / norm;
+                    acc.iter_mut().zip(y).for_each(|(a, y)| *a += w * y);
+                }
+                want.push(Tensor::from_vec(acc, (1, hidden), &Device::Cpu)?);
+            }
+            let want = Tensor::cat(&want, 0)?;
+            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+            let diff = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            // The GEMM path multiplies in f16.
+            let tol = if !device.is_cpu() && tokens * top_k >= 2048 {
+                5e-3
+            } else {
+                1e-4
+            };
+            assert!(
+                diff / scale < tol,
+                "{device:?} tokens {tokens}: rel diff {}",
+                diff / scale
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "sycl")]
     #[test]
     fn sycl_packed_iquant_experts_match_dequantized_reference() -> Result<()> {
@@ -5963,6 +6529,8 @@ mod tests {
             moe_intermediate_size: inter,
             norm_topk_prob: true,
             decoder_sparse_step: None,
+            gating: crate::models::modules::moe::MoeGating::Softmax,
+            activation: crate::models::modules::moe::MoeActivation::SwiGlu,
         };
         let block = SparseMoeBlock::new_from_gguf(&config, &mut gg, 0, device)?;
         assert!(
