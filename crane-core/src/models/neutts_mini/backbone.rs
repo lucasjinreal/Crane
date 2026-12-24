@@ -12,8 +12,28 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use candle_core::{D, DType, Device, IndexOp, Module, Tensor};
+use candle_core::quantized::QMatMul;
+use candle_nn::LayerNorm;
 
 use crate::ops::linear::LinearLayer;
+
+/// Load a q8_0 GGUF tensor as a [`LinearLayer`] via candle's `QMatMul`.
+///
+/// The packed `QTensor` variant is the fastest on both devices for this small
+/// model: on CUDA candle's q8_0 matmul reads the packed weights directly
+/// (measured faster than a cached-f16 `TensorF16`, whose per-call f32↔f16
+/// casts add kernel launches to every small matvec); on CPU it quantizes the
+/// activation per row and runs an integer `vec_dot_q8_0_q8_0` (ggml's scheme).
+pub(crate) fn qlinear<R: std::io::Read + std::io::Seek>(
+    gg: &mut crate::quantized::gguf_file::Gguf<R>,
+    name: &str,
+    _device: &Device,
+) -> Result<LinearLayer> {
+    let qt = gg.tensor(name)?;
+    Ok(LinearLayer::quantized(QMatMul::from_arc(
+        std::sync::Arc::new(qt),
+    )?))
+}
 
 use super::flow::FlowHead;
 use super::tokenizer::{Bpe, Spm};
@@ -76,12 +96,10 @@ pub struct Settings {
 
 #[derive(Clone)]
 pub struct Block {
-    pub ln1_w: Tensor,
-    pub ln1_b: Tensor,
+    pub ln1: LayerNorm,
     pub qkv: LinearLayer, // [3d, d] q8_0
     pub o: LinearLayer,   // [d, d] q8_0
-    pub ln2_w: Tensor,
-    pub ln2_b: Tensor,
+    pub ln2: LayerNorm,
     pub w1: LinearLayer, // [ffn, d] q8_0
     pub w2: LinearLayer, // [d, ffn] q8_0
 }
@@ -114,8 +132,7 @@ pub struct Backbone {
     pub inp: Tensor, // [d, xdim]
     pub bos: Tensor, // [d]
     pub bos_host: Vec<f32>,
-    pub ln_w: Tensor,
-    pub ln_b: Tensor,
+    pub ln: LayerNorm,
     pub zproj: Tensor, // [z_dim, d]
     pub ev_w: Tensor,  // [NE, z_dim]
     pub ev_b: Tensor,  // [NE]
@@ -214,18 +231,18 @@ impl Backbone {
         for i in 0..hp.layers {
             for w in ["qkv", "o", "w1", "w2"] {
                 let n = format!("blocks.{i}.{w}.weight");
-                q.insert(n.clone(), gg.linear(&n)?);
+                q.insert(n.clone(), qlinear(&mut gg, &n, device)?);
             }
         }
         for i in 0..4 {
             for w in ["ada.1", "mlp.0", "mlp.2"] {
                 let n = format!("head.blocks.{i}.{w}.weight");
-                q.insert(n.clone(), gg.linear(&n)?);
+                q.insert(n.clone(), qlinear(&mut gg, &n, device)?);
             }
         }
         q.insert(
             "head.fada.1.weight".to_string(),
-            gg.linear("head.fada.1.weight")?,
+            qlinear(&mut gg, "head.fada.1.weight", device)?,
         );
         let mut t = |name: &str| -> Result<Tensor> {
             gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
@@ -234,12 +251,18 @@ impl Backbone {
         let mut blocks = Vec::with_capacity(hp.layers);
         for i in 0..hp.layers {
             blocks.push(Block {
-                ln1_w: t(&format!("blocks.{i}.ln1.weight"))?,
-                ln1_b: t(&format!("blocks.{i}.ln1.bias"))?,
+                ln1: LayerNorm::new(
+                    t(&format!("blocks.{i}.ln1.weight"))?,
+                    t(&format!("blocks.{i}.ln1.bias"))?,
+                    1e-5,
+                ),
                 qkv: q.remove(&format!("blocks.{i}.qkv.weight")).expect("preloaded"),
                 o: q.remove(&format!("blocks.{i}.o.weight")).expect("preloaded"),
-                ln2_w: t(&format!("blocks.{i}.ln2.weight"))?,
-                ln2_b: t(&format!("blocks.{i}.ln2.bias"))?,
+                ln2: LayerNorm::new(
+                    t(&format!("blocks.{i}.ln2.weight"))?,
+                    t(&format!("blocks.{i}.ln2.bias"))?,
+                    1e-5,
+                ),
                 w1: q.remove(&format!("blocks.{i}.w1.weight")).expect("preloaded"),
                 w2: q.remove(&format!("blocks.{i}.w2.weight")).expect("preloaded"),
             });
@@ -345,8 +368,7 @@ impl Backbone {
             inp: t("inp.weight")?,
             bos,
             bos_host,
-            ln_w: t("ln.weight")?,
-            ln_b: t("ln.bias")?,
+            ln: LayerNorm::new(t("ln.weight")?, t("ln.bias")?, 1e-5),
             zproj: t("zproj.weight")?,
             ev_w: t("ev.weight")?,
             ev_b: t("ev.bias")?,
@@ -673,7 +695,7 @@ impl Branch {
                 u = Some(x.clone());
             }
             let b = &bb.blocks[app.block];
-            let h = layernorm(&x, &b.ln1_w, &b.ln1_b, 1e-5)?;
+            let h = crate::ops::float_math::layer_norm::forward(&b.ln1, &x)?;
             if dump_act && l == 0 {
                 let hv = h.i(0)?.flatten_all()?.to_vec1::<f32>()?;
                 eprint!("DUMP rs h0:");
@@ -812,7 +834,7 @@ impl Branch {
                 }
             }
             x = x.broadcast_add(&b.o.forward(&a)?)?;
-            let h = layernorm(&x, &b.ln2_w, &b.ln2_b, 1e-5)?;
+            let h = crate::ops::float_math::layer_norm::forward(&b.ln2, &x)?;
             let f = gelu_fast(&b.w1.forward(&h)?)?;
             x = x.broadcast_add(&b.w2.forward(&f)?)?;
             if dump_act && l == 0 {
@@ -845,7 +867,7 @@ impl Branch {
         }
 
         let last = x.i(n - 1)?.unsqueeze(0)?; // [1, d]
-        let ln = layernorm(&last, &bb.ln_w, &bb.ln_b, 1e-5)?;
+        let ln = crate::ops::float_math::layer_norm::forward(&bb.ln, &last)?;
         let z = ln.matmul(&bb.zproj.t()?)?; // [1, z_dim]
         self.n_past += n;
         Ok(z)

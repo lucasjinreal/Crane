@@ -17,7 +17,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use candle_core::{D, DType, Device, IndexOp, Module, Tensor};
 
-use super::backbone::rmsnorm;
+use crate::ops::float_math::rms_norm;
 use crate::ops::linear::LinearLayer;
 
 const TF_FRAMES: usize = 72;
@@ -194,10 +194,13 @@ impl Decoder {
         for l in 0..n_layers {
             for w in ["qkv", "o", "w1g", "w1u", "w2"] {
                 let n = format!("tf.{l}.{w}");
-                q.insert(n.clone(), gg.linear(&n)?);
+                q.insert(n.clone(), super::backbone::qlinear(&mut gg, &n, device)?);
             }
         }
-        q.insert("inp.weight".to_string(), gg.linear("inp.weight")?);
+        q.insert(
+            "inp.weight".to_string(),
+            super::backbone::qlinear(&mut gg, "inp.weight", device)?,
+        );
         let mut t = |name: &str| -> Result<Tensor> {
             gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
         };
@@ -427,7 +430,7 @@ impl Decoder {
         let scale = 1.0f64 / (dh as f64).sqrt();
         let keep = l.min(self.window - 1);
         for (li, layer) in self.layers.iter().enumerate() {
-            let h = rmsnorm(&x, &layer.n1, 1e-6)?;
+            let h = rms_norm(&x, Some(&layer.n1), 1e-6)?;
             let qkv = layer.qkv.forward(&h)?; // [t2, 3*dim]
             let q = qkv.narrow(1, 0, dim)?.reshape((t2, heads, dh))?;
             let k = qkv.narrow(1, dim, dim)?.reshape((t2, heads, dh))?;
@@ -460,12 +463,12 @@ impl Decoder {
             let vt = v_all.reshape((l, heads, dh))?.permute((1, 0, 2))?.contiguous()?; // [heads, l, dh]
             let a = p.matmul(&vt)?.permute((1, 0, 2))?.contiguous()?.reshape((t2, dim))?;
             x = (x + layer.o.forward(&a)?.broadcast_mul(&layer.ls1)?)?;
-            let h = rmsnorm(&x, &layer.n2, 1e-6)?;
+            let h = rms_norm(&x, Some(&layer.n2), 1e-6)?;
             let gu = (layer.w1g.forward(&h)?.silu()? * &layer.w1u.forward(&h)?)?;
             x = (x + layer.w2.forward(&gu)?.broadcast_mul(&layer.ls2)?)?;
         }
         st.pos += t2;
-        Ok(rmsnorm(&x, &self.tf_norm, 1e-6)?)
+        Ok(rms_norm(&x, Some(&self.tf_norm), 1e-6)?)
     }
 
     fn rope(&self, x: &Tensor, pos: &Tensor) -> Result<Tensor> {

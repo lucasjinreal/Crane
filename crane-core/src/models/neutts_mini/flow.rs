@@ -11,12 +11,11 @@
 use anyhow::Result;
 use candle_core::{D, Device, IndexOp, Module, Tensor};
 
-use super::backbone::layernorm;
+use candle_nn::LayerNorm;
 use crate::ops::linear::LinearLayer;
 
 struct HeadBlock {
-    ln_w: Tensor,
-    ln_b: Tensor,
+    ln: LayerNorm,
     mlp0: LinearLayer, // q8_0 [W, W]
     mlp0_b: Tensor,
     mlp2: LinearLayer, // q8_0 [W, W]
@@ -51,8 +50,11 @@ impl FlowHead {
         let mut hblocks = Vec::new();
         for i in 0..4 {
             hblocks.push(HeadBlock {
-                ln_w: load(&format!("head.blocks.{i}.ln.weight"))?,
-                ln_b: load(&format!("head.blocks.{i}.ln.bias"))?,
+                ln: LayerNorm::new(
+                    load(&format!("head.blocks.{i}.ln.weight"))?,
+                    load(&format!("head.blocks.{i}.ln.bias"))?,
+                    1e-6,
+                ),
                 mlp0: q.remove(&format!("head.blocks.{i}.mlp.0.weight")).expect("preloaded"),
                 mlp0_b: load(&format!("head.blocks.{i}.mlp.0.bias"))?,
                 mlp2: q.remove(&format!("head.blocks.{i}.mlp.2.weight")).expect("preloaded"),
@@ -103,7 +105,7 @@ impl FlowHead {
                 let sh = a.narrow(1, 0, w)?;
                 let sc = a.narrow(1, w, w)?;
                 let g = a.narrow(1, 2 * w, w)?;
-                let hn = layernorm(&h, &b.ln_w, &b.ln_b, 1e-6)?;
+                let hn = crate::ops::float_math::layer_norm::forward(&b.ln, &h)?;
                 // Reference: t = (norm(h)*ln_w + ln_b) * (sc + 1) + sh — the
                 // adaLN scale carries a structural +1 (ggml_scale_bias(·,1,1))
                 // and the shift term is added after scaling.
