@@ -11,7 +11,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use candle_core::{D, DType, Device, IndexOp, Tensor};
+use candle_core::{D, DType, Device, IndexOp, Module, Tensor};
+
+use crate::ops::linear::LinearLayer;
 
 use super::flow::FlowHead;
 use super::tokenizer::{Bpe, Spm};
@@ -76,12 +78,12 @@ pub struct Settings {
 pub struct Block {
     pub ln1_w: Tensor,
     pub ln1_b: Tensor,
-    pub qkv: Tensor, // [3d, d]
-    pub o: Tensor,   // [d, d]
+    pub qkv: LinearLayer, // [3d, d] q8_0
+    pub o: LinearLayer,   // [d, d] q8_0
     pub ln2_w: Tensor,
     pub ln2_b: Tensor,
-    pub w1: Tensor, // [ffn, d]
-    pub w2: Tensor, // [d, ffn]
+    pub w1: LinearLayer, // [ffn, d] q8_0
+    pub w2: LinearLayer, // [d, ffn] q8_0
 }
 
 fn meta_f64(md: &std::collections::HashMap<String, gguf_file::Value>, key: &str) -> Result<f64> {
@@ -162,9 +164,6 @@ impl Backbone {
         let mut gg = Gguf::new(ct, cursor, device.clone(), DType::F32);
         let metag = gg.metadata().clone();
         let md = GgufMetadata::new(&metag);
-        let mut t = |name: &str| -> Result<Tensor> {
-            gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
-        };
 
         let hp = HParams {
             tok_vocab: md.usize("minitts.tok_vocab")? as _,
@@ -204,17 +203,45 @@ impl Backbone {
             bail!("settings.r50 doesn't match languages");
         }
 
+        // q8_0 weights stay packed: load them as QMatMul linear layers (the
+        // same path the other GGUF models use) instead of dequantizing to f32.
+        // Candle quantizes the activation per row and runs an integer q8_0 dot
+        // product on CPU (matching ggml's scheme); on CUDA it dequantizes to
+        // f16 for tensor-core gemm. Loaded before the `t` closure so the two
+        // mutable borrows of `gg` don't overlap.
+        let mut q: std::collections::HashMap<String, LinearLayer> =
+            std::collections::HashMap::new();
+        for i in 0..hp.layers {
+            for w in ["qkv", "o", "w1", "w2"] {
+                let n = format!("blocks.{i}.{w}.weight");
+                q.insert(n.clone(), gg.linear(&n)?);
+            }
+        }
+        for i in 0..4 {
+            for w in ["ada.1", "mlp.0", "mlp.2"] {
+                let n = format!("head.blocks.{i}.{w}.weight");
+                q.insert(n.clone(), gg.linear(&n)?);
+            }
+        }
+        q.insert(
+            "head.fada.1.weight".to_string(),
+            gg.linear("head.fada.1.weight")?,
+        );
+        let mut t = |name: &str| -> Result<Tensor> {
+            gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
+        };
+
         let mut blocks = Vec::with_capacity(hp.layers);
         for i in 0..hp.layers {
             blocks.push(Block {
                 ln1_w: t(&format!("blocks.{i}.ln1.weight"))?,
                 ln1_b: t(&format!("blocks.{i}.ln1.bias"))?,
-                qkv: t(&format!("blocks.{i}.qkv.weight"))?,
-                o: t(&format!("blocks.{i}.o.weight"))?,
+                qkv: q.remove(&format!("blocks.{i}.qkv.weight")).expect("preloaded"),
+                o: q.remove(&format!("blocks.{i}.o.weight")).expect("preloaded"),
                 ln2_w: t(&format!("blocks.{i}.ln2.weight"))?,
                 ln2_b: t(&format!("blocks.{i}.ln2.bias"))?,
-                w1: t(&format!("blocks.{i}.w1.weight"))?,
-                w2: t(&format!("blocks.{i}.w2.weight"))?,
+                w1: q.remove(&format!("blocks.{i}.w1.weight")).expect("preloaded"),
+                w2: q.remove(&format!("blocks.{i}.w2.weight")).expect("preloaded"),
             });
         }
 
@@ -306,7 +333,7 @@ impl Backbone {
         let rope_cos = ang.cos()?.contiguous()?;
         let rope_sin = ang.sin()?.contiguous()?;
 
-        let head = FlowHead::new(device, settings.steps, hp.head_width, &mut |n| t(n))?;
+        let head = FlowHead::new(device, settings.steps, hp.head_width, &mut |n| t(n), &mut q)?;
 
         Ok(Self {
             hp,
@@ -495,37 +522,12 @@ pub(crate) fn softmax_last(x: &Tensor) -> Result<Tensor> {
     Ok(e.broadcast_div(&sum)?)
 }
 
-/// ggml's quantized inference rounds activations through q8_0 before every
-/// q8_0-weight matmul (`vec_dot_type = Q8_0`, `from_float = quantize_row_q8_0`):
-/// per 32-element block along the reduction dim, scale = f16(amax/127),
-/// q = round(x · (1/d_f32)), and the dot product uses q · f16(scale) against
-/// the dequantized weights. Reproducing that round-trip keeps this port
-/// numerically aligned with the reference engine. Set `CRANE_NEUTTS_F32_ACT=1`
-/// to skip it (higher precision, faster, but output diverges from the
-/// reference engine's sampled tokens).
-pub fn q8_act(x: &Tensor) -> Result<Tensor> {
-    if f32_act_enabled() {
-        return Ok(x.clone());
-    }
-    let dims = x.dims().to_vec();
-    let k = *dims.last().context("q8_act: empty tensor")?;
-    anyhow::ensure!(k % 32 == 0, "q8_act: reduction dim {k} not divisible by 32");
-    let rows = x.dim(0)?;
-    let xb = x.reshape((rows, k / 32, 32))?;
-    let amax = xb.abs()?.max_keepdim(D::Minus1)?; // [rows, nb, 1]
-    let d = (amax / 127.0f64)?;
-    let d16 = d.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
-    // id = d ? 1/d : 0, from the *unrounded* f32 d (as in quantize_row_q8_0)
-    let id = d.gt(0.0f64)?.where_cond(&d.recip()?, &Tensor::zeros_like(&d)?)?;
-    let q = xb.broadcast_mul(&id)?.round()?;
-    let xp = q.broadcast_mul(&d16)?;
-    Ok(xp.reshape(dims)?)
-}
-
-fn f32_act_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CRANE_NEUTTS_F32_ACT").is_some())
-}
+// NOTE: the q8_0 activation round-trip that used to live here (`q8_act` +
+// `CRANE_NEUTTS_F32_ACT`) is gone: every q8_0 weight now goes through candle's
+// `QMatMul`/`LinearLayer` (the same path the other GGUF models use), which
+// quantizes the activation per row and runs an integer q8_0 dot product on CPU
+// (matching ggml's `vec_dot_type = Q8_0` scheme) and dequantizes to f16 for
+// tensor-core gemm on CUDA. No manual activation quantization is needed.
 
 /// One KV-cached branch of the backbone (the reference's `minitts::Branch`).
 ///
@@ -680,7 +682,7 @@ impl Branch {
                 }
                 eprintln!();
             }
-            let qkv = q8_act(&h)?.matmul(&b.qkv.t()?)?; // [n, 3d]
+            let qkv = b.qkv.forward(&h)?; // [n, 3d]
             if dump_act && l == 0 {
                 let qv = qkv.i(0)?.flatten_all()?.to_vec1::<f32>()?;
                 eprint!("DUMP rs qkv0:");
@@ -809,11 +811,10 @@ impl Branch {
                     eprintln!();
                 }
             }
-            x = x.broadcast_add(&q8_act(&a)?.matmul(&b.o.t()?)?)?;
+            x = x.broadcast_add(&b.o.forward(&a)?)?;
             let h = layernorm(&x, &b.ln2_w, &b.ln2_b, 1e-5)?;
-            let hq = q8_act(&h)?;
-            let f = gelu_fast(&hq.matmul(&b.w1.t()?)?)?;
-            x = x.broadcast_add(&q8_act(&f)?.matmul(&b.w2.t()?)?)?;
+            let f = gelu_fast(&b.w1.forward(&h)?)?;
+            x = x.broadcast_add(&b.w2.forward(&f)?)?;
             if dump_act && l == 0 {
                 for row in [0usize, 1] {
                     let xv = x.i(row)?.flatten_all()?.to_vec1::<f32>()?;

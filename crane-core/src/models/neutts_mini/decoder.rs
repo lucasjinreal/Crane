@@ -15,9 +15,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use candle_core::{D, DType, Device, IndexOp, Tensor};
+use candle_core::{D, DType, Device, IndexOp, Module, Tensor};
 
-use super::backbone::{q8_act, rmsnorm};
+use super::backbone::rmsnorm;
+use crate::ops::linear::LinearLayer;
 
 const TF_FRAMES: usize = 72;
 
@@ -57,11 +58,11 @@ struct Stage {
 struct TFLayer {
     n1: Tensor,
     n2: Tensor,
-    qkv: Tensor, // [3*dim, dim]
-    o: Tensor,   // [dim, dim]
-    w1g: Tensor, // [ff, dim]
-    w1u: Tensor, // [ff, dim]
-    w2: Tensor,  // [dim, ff]
+    qkv: LinearLayer, // [3*dim, dim] q8_0
+    o: LinearLayer,   // [dim, dim] q8_0
+    w1g: LinearLayer, // [ff, dim] q8_0
+    w1u: LinearLayer, // [ff, dim] q8_0
+    w2: LinearLayer,  // [dim, ff] q8_0
     ls1: Tensor,
     ls2: Tensor,
 }
@@ -96,7 +97,7 @@ pub struct Decoder {
     w_rvq: Tensor, // [d, 512]
     nmean: Tensor,
     nstd: Tensor,
-    inp_w: Tensor, // [dim, d]
+    inp: LinearLayer, // [dim, d] q8_0
     inp_b: Tensor,
     up_w: Tensor, // [4, dim]
     up_b: Tensor,
@@ -167,9 +168,6 @@ impl Decoder {
         let mut gg = Gguf::new(ct, cursor, device.clone(), DType::F32);
         let metag = gg.metadata().clone();
         let md = GgufMetadata::new(&metag);
-        let mut t = |name: &str| -> Result<Tensor> {
-            gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
-        };
 
         let d = md.usize("minidec.d")?;
         let dim = md.usize("minidec.dim")?;
@@ -187,16 +185,33 @@ impl Decoder {
             bail!("bad stage lists");
         }
 
+        // q8_0 weights stay packed as QMatMul layers (integer q8_0 dot on CPU,
+        // f16 tensor-core gemm on CUDA) instead of dequantizing to f32. Loaded
+        // before the `t` closure so the two mutable borrows of `gg` don't
+        // overlap.
+        let mut q: std::collections::HashMap<String, LinearLayer> =
+            std::collections::HashMap::new();
+        for l in 0..n_layers {
+            for w in ["qkv", "o", "w1g", "w1u", "w2"] {
+                let n = format!("tf.{l}.{w}");
+                q.insert(n.clone(), gg.linear(&n)?);
+            }
+        }
+        q.insert("inp.weight".to_string(), gg.linear("inp.weight")?);
+        let mut t = |name: &str| -> Result<Tensor> {
+            gg.dequant_tensor(name).with_context(|| format!("tensor {name}"))
+        };
+
         let mut layers = Vec::new();
         for l in 0..n_layers {
             layers.push(TFLayer {
                 n1: t(&format!("tf.{l}.n1"))?,
                 n2: t(&format!("tf.{l}.n2"))?,
-                qkv: t(&format!("tf.{l}.qkv"))?,
-                o: t(&format!("tf.{l}.o"))?,
-                w1g: t(&format!("tf.{l}.w1g"))?,
-                w1u: t(&format!("tf.{l}.w1u"))?,
-                w2: t(&format!("tf.{l}.w2"))?,
+                qkv: q.remove(&format!("tf.{l}.qkv")).expect("preloaded"),
+                o: q.remove(&format!("tf.{l}.o")).expect("preloaded"),
+                w1g: q.remove(&format!("tf.{l}.w1g")).expect("preloaded"),
+                w1u: q.remove(&format!("tf.{l}.w1u")).expect("preloaded"),
+                w2: q.remove(&format!("tf.{l}.w2")).expect("preloaded"),
                 ls1: t(&format!("tf.{l}.ls1"))?,
                 ls2: t(&format!("tf.{l}.ls2"))?,
             });
@@ -290,7 +305,7 @@ impl Decoder {
             w_rvq: t("latent.w_rvq")?,
             nmean: t("norm.mean")?,
             nstd: t("norm.std")?,
-            inp_w: t("inp.weight")?,
+            inp: q.remove("inp.weight").expect("preloaded"),
             inp_b: t("inp.bias")?,
             up_w: t("up.weight")?,
             up_b: t("up.bias")?,
@@ -377,7 +392,7 @@ impl Decoder {
 
         // Input projection + 2× overlap-add upsampling.
         let in_t = Tensor::from_slice(inp, (n, self.d), device)?;
-        let mut x = q8_act(&in_t)?.matmul(&self.inp_w.t()?)?.broadcast_add(&self.inp_b)?; // [n, dim]
+        let mut x = self.inp.forward(&in_t)?.broadcast_add(&self.inp_b)?; // [n, dim]
         let z3 = x.unsqueeze(1)?.broadcast_mul(&self.up_w.unsqueeze(0)?)?; // [n, 4, dim]
         let a = z3.narrow(1, 0, 2)?;
         let b = z3.narrow(1, 2, 2)?;
@@ -413,8 +428,7 @@ impl Decoder {
         let keep = l.min(self.window - 1);
         for (li, layer) in self.layers.iter().enumerate() {
             let h = rmsnorm(&x, &layer.n1, 1e-6)?;
-            let hq = q8_act(&h)?;
-            let qkv = hq.matmul(&layer.qkv.t()?)?; // [t2, 3*dim]
+            let qkv = layer.qkv.forward(&h)?; // [t2, 3*dim]
             let q = qkv.narrow(1, 0, dim)?.reshape((t2, heads, dh))?;
             let k = qkv.narrow(1, dim, dim)?.reshape((t2, heads, dh))?;
             let v = qkv.narrow(1, 2 * dim, dim)?.reshape((t2, heads, dh))?;
@@ -445,11 +459,10 @@ impl Decoder {
             let p = e.broadcast_div(&sum)?;
             let vt = v_all.reshape((l, heads, dh))?.permute((1, 0, 2))?.contiguous()?; // [heads, l, dh]
             let a = p.matmul(&vt)?.permute((1, 0, 2))?.contiguous()?.reshape((t2, dim))?;
-            x = (x + q8_act(&a)?.matmul(&layer.o.t()?)?.broadcast_mul(&layer.ls1)?)?;
+            x = (x + layer.o.forward(&a)?.broadcast_mul(&layer.ls1)?)?;
             let h = rmsnorm(&x, &layer.n2, 1e-6)?;
-            let hq = q8_act(&h)?;
-            let gu = (hq.matmul(&layer.w1g.t()?)?.silu()? * &hq.matmul(&layer.w1u.t()?)?)?;
-            x = (x + q8_act(&gu)?.matmul(&layer.w2.t()?)?.broadcast_mul(&layer.ls2)?)?;
+            let gu = (layer.w1g.forward(&h)?.silu()? * &layer.w1u.forward(&h)?)?;
+            x = (x + layer.w2.forward(&gu)?.broadcast_mul(&layer.ls2)?)?;
         }
         st.pos += t2;
         Ok(rmsnorm(&x, &self.tf_norm, 1e-6)?)

@@ -115,7 +115,7 @@ fn frame_limit(bb: &super::backbone::Backbone, li: usize, n: i64) -> usize {
     let mult: f64 = std::env::var("CRANE_NEUTTS_FRAME_MULT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(2.0);
+        .unwrap_or(3.0);
     let f = 3.0 * mult * bb.settings.r50[li] * n as f64;
     std::cmp::min(f.ceil() as usize + 50, bb.settings.max_frames_cap)
 }

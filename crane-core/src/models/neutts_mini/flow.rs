@@ -9,19 +9,20 @@
 //!   guide embedding `zg` and the precomputed time embeddings.
 
 use anyhow::Result;
-use candle_core::{D, Device, IndexOp, Tensor};
+use candle_core::{D, Device, IndexOp, Module, Tensor};
 
-use super::backbone::{layernorm, q8_act};
+use super::backbone::layernorm;
+use crate::ops::linear::LinearLayer;
 
 struct HeadBlock {
     ln_w: Tensor,
     ln_b: Tensor,
-    mlp0_w: Tensor, // [W, W]
+    mlp0: LinearLayer, // q8_0 [W, W]
     mlp0_b: Tensor,
-    mlp2_w: Tensor, // [W, W]
+    mlp2: LinearLayer, // q8_0 [W, W]
     mlp2_b: Tensor,
-    ada_w: Tensor, // [3W, W]
-    ada_b: Tensor, // [3W]
+    ada: LinearLayer, // q8_0 [3W, W]
+    ada_b: Tensor,    // [3W]
 }
 
 pub struct FlowHead {
@@ -29,7 +30,7 @@ pub struct FlowHead {
     h_inp_b: Tensor,
     h_cond_w: Tensor, // [W, Z]
     h_cond_b: Tensor,
-    h_fada_w: Tensor, // [2W, W]
+    h_fada: LinearLayer, // q8_0 [2W, W]
     h_fada_b: Tensor,
     h_out_w: Tensor, // [X, W]
     h_out_b: Tensor,
@@ -45,17 +46,18 @@ impl FlowHead {
         steps: usize,
         head_width: usize,
         load: &mut impl FnMut(&str) -> Result<Tensor>,
+        q: &mut std::collections::HashMap<String, LinearLayer>,
     ) -> Result<Self> {
         let mut hblocks = Vec::new();
         for i in 0..4 {
             hblocks.push(HeadBlock {
                 ln_w: load(&format!("head.blocks.{i}.ln.weight"))?,
                 ln_b: load(&format!("head.blocks.{i}.ln.bias"))?,
-                mlp0_w: load(&format!("head.blocks.{i}.mlp.0.weight"))?,
+                mlp0: q.remove(&format!("head.blocks.{i}.mlp.0.weight")).expect("preloaded"),
                 mlp0_b: load(&format!("head.blocks.{i}.mlp.0.bias"))?,
-                mlp2_w: load(&format!("head.blocks.{i}.mlp.2.weight"))?,
+                mlp2: q.remove(&format!("head.blocks.{i}.mlp.2.weight")).expect("preloaded"),
                 mlp2_b: load(&format!("head.blocks.{i}.mlp.2.bias"))?,
-                ada_w: load(&format!("head.blocks.{i}.ada.1.weight"))?,
+                ada: q.remove(&format!("head.blocks.{i}.ada.1.weight")).expect("preloaded"),
                 ada_b: load(&format!("head.blocks.{i}.ada.1.bias"))?,
             });
         }
@@ -65,7 +67,7 @@ impl FlowHead {
             h_inp_b: load("head.inp.bias")?,
             h_cond_w: load("head.cond.weight")?,
             h_cond_b: load("head.cond.bias")?,
-            h_fada_w: load("head.fada.1.weight")?,
+            h_fada: q.remove("head.fada.1.weight").expect("preloaded"),
             h_fada_b: load("head.fada.1.bias")?,
             h_out_w: load("head.out.weight")?,
             h_out_b: load("head.out.bias")?,
@@ -82,13 +84,12 @@ impl FlowHead {
         // sy = silu(time_emb + cond(zg)): [S, W]
         let cz = zg.matmul(&self.h_cond_w.t()?)?.broadcast_add(&self.h_cond_b)?; // [1, W]
         let sy = self.time_emb.broadcast_add(&cz)?.silu()?; // [S, W]
-        let syq = q8_act(&sy)?;
         let ada: Vec<Tensor> = self
             .hblocks
             .iter()
-            .map(|b| -> Result<Tensor> { Ok(syq.matmul(&b.ada_w.t()?)?.broadcast_add(&b.ada_b)?) })
+            .map(|b| -> Result<Tensor> { Ok(b.ada.forward(&sy)?.broadcast_add(&b.ada_b)?) })
             .collect::<Result<_>>()?;
-        let f = syq.matmul(&self.h_fada_w.t()?)?.broadcast_add(&self.h_fada_b)?; // [S, 2W]
+        let f = self.h_fada.forward(&sy)?.broadcast_add(&self.h_fada_b)?; // [S, 2W]
 
         let mut x = x0.clone(); // [1, X]
         let inv_s = 1.0 / self.steps as f64;
@@ -109,9 +110,8 @@ impl FlowHead {
                 let t1 = (&hn * &sc)?;
                 let t2 = (t1 + &hn)?; // hn * (sc + 1)
                 let mut t = (t2 + &sh)?;
-                let tq = q8_act(&t)?;
-                t = (tq.matmul(&b.mlp0_w.t()?)?.broadcast_add(&b.mlp0_b)?).silu()?;
-                t = q8_act(&t)?.matmul(&b.mlp2_w.t()?)?.broadcast_add(&b.mlp2_b)?;
+                t = (b.mlp0.forward(&t)?.broadcast_add(&b.mlp0_b)?).silu()?;
+                t = b.mlp2.forward(&t)?.broadcast_add(&b.mlp2_b)?;
                 h = (h + (g * &t)?)?;
             }
             // Final block: unaffine norm, then o = norm(h) * (sc + 1) + sh.

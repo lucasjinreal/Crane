@@ -26,19 +26,26 @@
 //! `zg = zc + voice·(zc − zv)`, the grammar/MERGED step logic, the frame
 //! budget formula, and the `y_of_x`/`latent_in` decoder feed.
 //!
-//! **Known numeric gap.** The reference runs its q8_0 matmuls through ggml's
-//! integer block kernels (activations quantized to q8_0, exact integer dot
-//! products per 32-element block). This port quantizes activations the same
-//! way ([`q8_act`]) but computes the matmul in f32 on dequantized values,
-//! which differs by ~1e-6 relative per matmul. Across the 12-app looped
-//! schedule that error is amplified to ~0.5% on the readout logits, so the
-//! sampled trajectory diverges from the reference's (chaotic sensitivity: the
-//! first gap draw already flips the START offset). Consequences: audio is
-//! valid speech but paces slower than the reference (~2–3× on zh/ja), and the
-//! text-adaptive frame cap is therefore multiplied by 2 by default
-//! (`CRANE_NEUTTS_FRAME_MULT`, hard 30 s cap unchanged) so drifted
-//! trajectories still reach EOS instead of truncating mid-sentence. Closing
-//! the gap for good means ggml-exact q8_0 integer kernels (CPU + CUDA).
+//! **Quantization & numeric gap.** Every q8_0 weight (backbone qkv/o/w1/w2,
+//! the FlowHead ada/mlp/fada, the decoder input + transformer projections)
+//! is kept packed and run through candle's `QMatMul`/`LinearLayer` — the same
+//! path the other GGUF models use — not dequantized to f32. On CPU candle
+//! quantizes the activation per row (`from_float`, identical to ggml's
+//! `quantize_row_q8_0`) and runs an integer `vec_dot_q8_0_q8_0`; on CUDA it
+//! dequantizes to f16 for tensor-core gemm. This is both faster (GPU RTF
+//! ~0.11–0.13, CPU ~0.22–0.27) and numerically much closer to the reference
+//! than the old f32-dequant path ever was.
+//!
+//! A residual gap remains: candle's block accumulation (fma) and the CUDA f16
+//! gemm are not bit-identical to ggml's integer-dot-with-f32-accumulate, so
+//! the sampled trajectory still diverges from the reference's (chaotic
+//! sensitivity: the first gap draw already flips the START offset). The audio
+//! is valid speech but paces slower than the reference (~2–3× on zh/ja), so
+//! the text-adaptive frame cap is multiplied by 3 by default
+//! (`CRANE_NEUTTS_FRAME_MULT`, hard 30 s cap unchanged) to let drifted
+//! trajectories reach EOS instead of truncating mid-sentence. Closing the gap
+//! for good means ggml-exact integer kernels with matching accumulation order
+//! (and f32 accumulation on CUDA rather than f16 gemm).
 //!
 //! Not ported (deliberately, for this first usable version): Core ML / Neural
 //! Engine paths, cross-call KV reuse and the CoreML prefill planner (speed
