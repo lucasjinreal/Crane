@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use candle_core::{D, DType, Device, IndexOp, Module, Tensor};
 
 use crate::ops::float_math::rms_norm;
-use crate::ops::linear::LinearLayer;
+use super::q8::Q8Linear;
 
 const TF_FRAMES: usize = 72;
 
@@ -58,11 +58,11 @@ struct Stage {
 struct TFLayer {
     n1: Tensor,
     n2: Tensor,
-    qkv: LinearLayer, // [3*dim, dim] q8_0
-    o: LinearLayer,   // [dim, dim] q8_0
-    w1g: LinearLayer, // [ff, dim] q8_0
-    w1u: LinearLayer, // [ff, dim] q8_0
-    w2: LinearLayer,  // [dim, ff] q8_0
+    qkv: Q8Linear, // [3*dim, dim] q8_0
+    o: Q8Linear,   // [dim, dim] q8_0
+    w1g: Q8Linear, // [ff, dim] q8_0
+    w1u: Q8Linear, // [ff, dim] q8_0
+    w2: Q8Linear,  // [dim, ff] q8_0
     ls1: Tensor,
     ls2: Tensor,
 }
@@ -97,7 +97,7 @@ pub struct Decoder {
     w_rvq: Tensor, // [d, 512]
     nmean: Tensor,
     nstd: Tensor,
-    inp: LinearLayer, // [dim, d] q8_0
+    inp: Q8Linear, // [dim, d] q8_0
     inp_b: Tensor,
     up_w: Tensor, // [4, dim]
     up_b: Tensor,
@@ -185,11 +185,10 @@ impl Decoder {
             bail!("bad stage lists");
         }
 
-        // q8_0 weights stay packed as QMatMul layers (integer q8_0 dot on CPU,
-        // f16 tensor-core gemm on CUDA) instead of dequantizing to f32. Loaded
-        // before the `t` closure so the two mutable borrows of `gg` don't
-        // overlap.
-        let mut q: std::collections::HashMap<String, LinearLayer> =
+        // q8_0 weights load as Q8Linear (ggml-exact activation quantization —
+        // see backbone::qlinear / q8.rs). Loaded before the `t` closure so the
+        // two mutable borrows of `gg` don't overlap.
+        let mut q: std::collections::HashMap<String, Q8Linear> =
             std::collections::HashMap::new();
         for l in 0..n_layers {
             for w in ["qkv", "o", "w1g", "w1u", "w2"] {

@@ -68,6 +68,7 @@ pub mod frontend;
 pub mod generate;
 pub mod grammar;
 pub mod mt19937;
+pub mod q8;
 pub mod tokenizer;
 pub mod voice;
 pub mod zh_g2p;

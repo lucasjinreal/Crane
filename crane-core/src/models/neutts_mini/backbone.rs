@@ -12,27 +12,24 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use candle_core::{D, DType, Device, IndexOp, Module, Tensor};
-use candle_core::quantized::QMatMul;
 use candle_nn::LayerNorm;
 
-use crate::ops::linear::LinearLayer;
+use super::q8::Q8Linear;
 
-/// Load a q8_0 GGUF tensor as a [`LinearLayer`] via candle's `QMatMul`.
-///
-/// The packed `QTensor` variant is the fastest on both devices for this small
-/// model: on CUDA candle's q8_0 matmul reads the packed weights directly
-/// (measured faster than a cached-f16 `TensorF16`, whose per-call f32↔f16
-/// casts add kernel launches to every small matvec); on CPU it quantizes the
-/// activation per row and runs an integer `vec_dot_q8_0_q8_0` (ggml's scheme).
+/// Load a q8_0 GGUF tensor as a [`Q8Linear`] — the ggml-exact replacement for
+/// candle's `QMatMul`. The reference engine quantizes activations to Q8_0 for
+/// every q8_0-weight matmul (ggml `vec_dot_type = Q8_0` converts src1 with
+/// `quantize_row_q8_0`); candle's repack path instead quantizes to Q8_K, a
+/// different scheme whose ~1% per-matmul divergence derails the trajectory
+/// through the 12-app schedule. `Q8Linear` reproduces ggml's scheme exactly
+/// (see `q8.rs`).
 pub(crate) fn qlinear<R: std::io::Read + std::io::Seek>(
     gg: &mut crate::quantized::gguf_file::Gguf<R>,
     name: &str,
-    _device: &Device,
-) -> Result<LinearLayer> {
+    device: &Device,
+) -> Result<Q8Linear> {
     let qt = gg.tensor(name)?;
-    Ok(LinearLayer::quantized(QMatMul::from_arc(
-        std::sync::Arc::new(qt),
-    )?))
+    Ok(Q8Linear::from_qtensor(&qt, device)?)
 }
 
 use super::flow::FlowHead;
@@ -97,11 +94,11 @@ pub struct Settings {
 #[derive(Clone)]
 pub struct Block {
     pub ln1: LayerNorm,
-    pub qkv: LinearLayer, // [3d, d] q8_0
-    pub o: LinearLayer,   // [d, d] q8_0
+    pub qkv: Q8Linear, // [3d, d] q8_0
+    pub o: Q8Linear,   // [d, d] q8_0
     pub ln2: LayerNorm,
-    pub w1: LinearLayer, // [ffn, d] q8_0
-    pub w2: LinearLayer, // [d, ffn] q8_0
+    pub w1: Q8Linear, // [ffn, d] q8_0
+    pub w2: Q8Linear, // [d, ffn] q8_0
 }
 
 fn meta_f64(md: &std::collections::HashMap<String, gguf_file::Value>, key: &str) -> Result<f64> {
@@ -220,13 +217,10 @@ impl Backbone {
             bail!("settings.r50 doesn't match languages");
         }
 
-        // q8_0 weights stay packed: load them as QMatMul linear layers (the
-        // same path the other GGUF models use) instead of dequantizing to f32.
-        // Candle quantizes the activation per row and runs an integer q8_0 dot
-        // product on CPU (matching ggml's scheme); on CUDA it dequantizes to
-        // f16 for tensor-core gemm. Loaded before the `t` closure so the two
-        // mutable borrows of `gg` don't overlap.
-        let mut q: std::collections::HashMap<String, LinearLayer> =
+        // q8_0 weights load as Q8Linear (ggml-exact activation quantization,
+        // dequantized f32 weights — see q8.rs). Loaded before the `t` closure
+        // so the two mutable borrows of `gg` don't overlap.
+        let mut q: std::collections::HashMap<String, Q8Linear> =
             std::collections::HashMap::new();
         for i in 0..hp.layers {
             for w in ["qkv", "o", "w1", "w2"] {
@@ -677,10 +671,16 @@ impl Branch {
         let mut x0: Option<Tensor> = None;
         let mut u: Option<Tensor> = None;
         let dump_act = std::env::var_os("CRANE_NEUTTS_DUMP").is_some() && self.n_past == 0;
+        static FWD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let fwd = if dump_act {
+            FWD.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        };
         if dump_act {
-            let xv = x.i(0)?.flatten_all()?.to_vec1::<f32>()?;
-            eprint!("DUMP rs x0:");
-            for v in xv.iter().take(6) {
+            let xv = x.i(n - 1)?.flatten_all()?.to_vec1::<f32>()?;
+            eprint!("DUMP rs FWD{fwd} APP0 IN (last_id={}):", ids[n - 1]);
+            for v in xv.iter().take(8) {
                 eprint!(" {v:.6}");
             }
             eprintln!();
@@ -780,13 +780,20 @@ impl Branch {
             }
             let idxk = Tensor::from_vec(idxk, (heads, dh, n), device)?;
             self.k[l].scatter_set(&idxk, &k_t, 2)?;
-            let mut idxv2 = vec![0u32; heads * n * dh];
-            for i in 0..n {
-                for j in 0..heads * dh {
-                    idxv2[j * n + i] = (self.n_past + i) as u32;
+            let idxv2 = Tensor::from_vec({
+                // (heads, n, dh) layout: element (h, i, d) lives at flat
+                // h*n*dh + i*dh + d and must carry target position n_past+i.
+                let mut v = vec![0u32; heads * n * dh];
+                for h in 0..heads {
+                    for i in 0..n {
+                        let p = (self.n_past + i) as u32;
+                        for d in 0..dh {
+                            v[h * n * dh + i * dh + d] = p;
+                        }
+                    }
                 }
-            }
-            let idxv2 = Tensor::from_vec(idxv2, (heads, n, dh), device)?;
+                v
+            }, (heads, n, dh), device)?;
             self.v[l].scatter_set(&idxv2, &v_t, 1)?;
 
             let k_cache = &self.k[l]; // [H, dh, cap] contiguous
@@ -846,6 +853,15 @@ impl Branch {
                     }
                     eprintln!();
                 }
+            }
+
+            if dump_act {
+                let xv = x.i(n - 1)?.flatten_all()?.to_vec1::<f32>()?;
+                eprint!("DUMP rs FWD{fwd} APP{l} OUT:");
+                for v in xv.iter().take(8) {
+                    eprint!(" {v:.6}");
+                }
+                eprintln!();
             }
 
             if p >= 0 && (l + 1 == na || apps[l + 1].pass != p) {

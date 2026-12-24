@@ -12,15 +12,15 @@ use anyhow::Result;
 use candle_core::{D, Device, IndexOp, Module, Tensor};
 
 use candle_nn::LayerNorm;
-use crate::ops::linear::LinearLayer;
+use super::q8::Q8Linear;
 
 struct HeadBlock {
     ln: LayerNorm,
-    mlp0: LinearLayer, // q8_0 [W, W]
+    mlp0: Q8Linear, // q8_0 [W, W]
     mlp0_b: Tensor,
-    mlp2: LinearLayer, // q8_0 [W, W]
+    mlp2: Q8Linear, // q8_0 [W, W]
     mlp2_b: Tensor,
-    ada: LinearLayer, // q8_0 [3W, W]
+    ada: Q8Linear, // q8_0 [3W, W]
     ada_b: Tensor,    // [3W]
 }
 
@@ -29,7 +29,7 @@ pub struct FlowHead {
     h_inp_b: Tensor,
     h_cond_w: Tensor, // [W, Z]
     h_cond_b: Tensor,
-    h_fada: LinearLayer, // q8_0 [2W, W]
+    h_fada: Q8Linear, // q8_0 [2W, W]
     h_fada_b: Tensor,
     h_out_w: Tensor, // [X, W]
     h_out_b: Tensor,
@@ -45,7 +45,7 @@ impl FlowHead {
         steps: usize,
         head_width: usize,
         load: &mut impl FnMut(&str) -> Result<Tensor>,
-        q: &mut std::collections::HashMap<String, LinearLayer>,
+        q: &mut std::collections::HashMap<String, Q8Linear>,
     ) -> Result<Self> {
         let mut hblocks = Vec::new();
         for i in 0..4 {

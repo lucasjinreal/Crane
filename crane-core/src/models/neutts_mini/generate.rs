@@ -412,6 +412,14 @@ impl Generator {
         let (ids, frames) = build_seg(&ec, x_dim);
         let t_prof = std::time::Instant::now();
         let mut zc = c_branch.forward(bb, &ids, &frames)?;
+        if dump_pre1 {
+            let zv0 = zc.flatten_all()?.to_vec1::<f32>()?;
+            eprint!("DUMP rs SNAP zc_first:");
+            for x in zv0.iter().take(8) {
+                eprint!(" {x:.6}");
+            }
+            eprintln!();
+        }
         let mut zv = if let Some(v) = v_branch.as_mut() {
             let (vids, vframes) = build_seg(&head_v, x_dim);
             v.forward(bb, &vids, &vframes)?
