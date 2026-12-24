@@ -152,6 +152,10 @@ pub struct Backbone {
     // RoPE tables: [rope_n_pos, dh/2]
     rope_cos: Tensor,
     rope_sin: Tensor,
+    /// Flat f32 caches of the RoPE tables for the workspace executor (avoids
+    /// per-step 256 KB copies).
+    rope_cos_f: Vec<f32>,
+    rope_sin_f: Vec<f32>,
     rope_n_pos: usize,
 
     pub spm: Spm,
@@ -349,6 +353,8 @@ impl Backbone {
         let ang = pos.reshape((rope_n_pos, 1))?.broadcast_mul(&inv_t)?;
         let rope_cos = ang.cos()?.contiguous()?;
         let rope_sin = ang.sin()?.contiguous()?;
+        let rope_cos_f = rope_cos.flatten_all()?.to_vec1::<f32>()?;
+        let rope_sin_f = rope_sin.flatten_all()?.to_vec1::<f32>()?;
 
         let head = FlowHead::new(device, settings.steps, hp.head_width, &mut |n| t(n), &mut q)?;
 
@@ -379,6 +385,8 @@ impl Backbone {
             head,
             rope_cos,
             rope_sin,
+            rope_cos_f,
+            rope_sin_f,
             rope_n_pos,
             spm,
             qwen,
@@ -1023,6 +1031,232 @@ impl Branch {
 ///
 /// `ids_v`/`frames_v` are `Some` when the voice branch runs; the two
 /// segments may have different lengths (prefill: c = head+voice, v = head).
+/// ggml-style decode-step executor: the [`forward_pair`] schedule loop over
+/// preallocated flat-f32 workspace buffers, with every elementwise kernel
+/// replicated bit-for-bit from its candle chain ([`super::exec`] — each has
+/// a unit test) and the q8_0 matmuls on the spin pool
+/// ([`super::q8pool::matmul_packed`], also bit-identical).
+///
+/// Why: the candle op chain pays ~1-3 µs of per-op overhead (allocation,
+/// layout bookkeeping, storage locks) plus ~15 µs/call barrier-pool dispatch
+/// inside `k_quants` — measured at ~0.6 ms/step of pure dispatch across the
+/// ~360 ops of a decode step. The official ggml engine runs the same
+/// schedule in ~0.6 ms/step *total* by executing whole graphs over
+/// preallocated buffers. This executor is that structure for the decode step
+/// (v1 scope: m_c = m_v = 1, both branches; build_input, the KV scatter and
+/// the f32 zproj readout stay on candle ops).
+///
+/// Alignment: every replaced op is unit-tested bit-identical, so the
+/// reference-engine stream alignment is preserved by construction (verified
+/// end-to-end on en 'The'/fox afterwards).
+pub fn decode_step_exec(
+    bb: &Backbone,
+    c: &mut Branch,
+    v: &mut Branch,
+    ids: &[i32],
+    frames: &[f32],
+    ws: &mut super::exec::ExecWs,
+) -> Result<(Tensor, Tensor)> {
+    use super::exec::{self, ExecWs};
+    let _ = ws.max_m;
+    let device = &bb.device;
+    let d = bb.hp.d;
+    let heads = bb.hp.heads;
+    let dh = d / heads;
+    let ffn = bb.hp.ffn;
+    let scale = 1.0f64 / (dh as f64).sqrt();
+    let m_c = ids.len();
+    let m_v = m_c; // decode feeds the same segment to both branches
+    let m = m_c + m_v;
+    debug_assert!(m <= ws.max_m);
+
+    c.ensure(c.n_past + m_c)?;
+    v.ensure(v.n_past + m_v)?;
+    let (x_ct, pos_ct, _mask_c, n_kv_c) = build_input(bb, c, ids, frames)?;
+    let (x_vt, pos_vt, _mask_v, n_kv_v) = build_input(bb, v, ids, frames)?;
+
+    // Stack activations into the workspace (c rows first, as forward_pair's
+    // cat order) and gather the per-row positions.
+    let xc = x_ct.flatten_all()?.to_vec1::<f32>()?;
+    let xv = x_vt.flatten_all()?.to_vec1::<f32>()?;
+    ws.x[..m_c * d].copy_from_slice(&xc);
+    ws.x[m_c * d..m * d].copy_from_slice(&xv);
+    let mut pos = vec![0u32; m];
+    pos[..m_c].copy_from_slice(&pos_ct.flatten_all()?.to_vec1::<u32>()?);
+    pos[m_c..m].copy_from_slice(&pos_vt.flatten_all()?.to_vec1::<u32>()?);
+
+    // RoPE tables: flat caches built at load time (no per-step copies).
+    let cos = bb.rope_cos_f.as_slice();
+    let sin = bb.rope_sin_f.as_slice();
+
+    let apps = &bb.schedule;
+    let na = apps.len();
+
+    for (l, app) in apps.iter().enumerate() {
+        let p = app.pass;
+        if p >= 0 && (l == 0 || apps[l - 1].pass != p) {
+            // Pass entry: remember x, add the loop embedding, remember u.
+            ws.x0[..m * d].copy_from_slice(&ws.x[..m * d]);
+            if let Some(le) = &bb.loop_emb {
+                let ler = le.i(p as usize)?.flatten_all()?.to_vec1::<f32>()?;
+                for i in 0..m {
+                    let row = &mut ws.x[i * d..(i + 1) * d];
+                    for j in 0..d {
+                        row[j] += ler[j];
+                    }
+                }
+            }
+            ws.u[..m * d].copy_from_slice(&ws.x[..m * d]);
+        }
+        let b = &bb.blocks[app.block];
+
+        // ln1 → h (candle-nn's fused CPU layer_norm, replicated).
+        crate::cpu_f32_slice!(_lg1, _ll1, b.ln1.weight());
+        crate::cpu_f32_slice!(_bg1, _bl1, b.ln1.bias().expect("ln1 bias"));
+        exec::ln_rows(
+            &ws.x[..m * d],
+            &mut ws.h[..m * d],
+            m,
+            d,
+            _ll1,
+            _bl1,
+            b.ln1.eps() as f32,
+        );
+
+        // qkv → [m, 3d]; split q/k/v into contiguous [m, d] each.
+        exec::q8_exec(&b.qkv, &ws.h[..m * d], m, d, &mut ws.qkv[..m * 3 * d], &mut ws.lhs)?;
+        for i in 0..m {
+            ws.q_all[i * d..(i + 1) * d]
+                .copy_from_slice(&ws.qkv[i * 3 * d..i * 3 * d + d]);
+            ws.k_all[i * d..(i + 1) * d]
+                .copy_from_slice(&ws.qkv[i * 3 * d + d..i * 3 * d + 2 * d]);
+            ws.v_all[i * d..(i + 1) * d]
+                .copy_from_slice(&ws.qkv[i * 3 * d + 2 * d..(i + 1) * 3 * d]);
+        }
+
+        // RoPE q/k; the reference stores K/V through f16.
+        exec::rope_rows(
+            &ws.q_all[..m * d],
+            &mut ws.q_r[..m * d],
+            m,
+            heads,
+            dh,
+            &pos,
+            &cos,
+            &sin,
+        );
+        exec::rope_rows(
+            &ws.k_all[..m * d],
+            &mut ws.k_r[..m * d],
+            m,
+            heads,
+            dh,
+            &pos,
+            &cos,
+            &sin,
+        );
+        exec::f16rt_rows(&mut ws.k_r[..m * d]);
+        exec::f16rt_rows(&mut ws.v_all[..m * d]);
+
+        // Per-branch scatter + fused attention into the stacked `a`.
+        {
+            let k_t = Tensor::from_slice(&ws.k_r[..m_c * d], (m_c, heads, dh), device)?;
+            let v_t = Tensor::from_slice(&ws.v_all[..m_c * d], (m_c, heads, dh), device)?;
+            scatter_kv(c, l, &k_t, &v_t, m_c, device)?;
+            fused_attn_exec(bb, c, l, &ws.q_r, 0, m_c, n_kv_c, scale, d, &mut ws.a[..m_c * d])?;
+        }
+        {
+            let k_t = Tensor::from_slice(&ws.k_r[m_c * d..m * d], (m_v, heads, dh), device)?;
+            let v_t = Tensor::from_slice(&ws.v_all[m_c * d..m * d], (m_v, heads, dh), device)?;
+            scatter_kv(v, l, &k_t, &v_t, m_v, device)?;
+            fused_attn_exec(bb, v, l, &ws.q_r, m_c, m_v, n_kv_v, scale, d, &mut ws.a[m_c * d..m * d])?;
+        }
+
+        // o → residual.
+        exec::q8_exec(&b.o, &ws.a[..m * d], m, d, &mut ws.o[..m * d], &mut ws.lhs)?;
+        exec::add_rows(&mut ws.x[..m * d], &ws.o[..m * d]);
+
+        // ln2 → w1 → gelu → w2 → residual.
+        crate::cpu_f32_slice!(_lg2, _ll2, b.ln2.weight());
+        crate::cpu_f32_slice!(_bg2, _bl2, b.ln2.bias().expect("ln2 bias"));
+        exec::ln_rows(
+            &ws.x[..m * d],
+            &mut ws.h2[..m * d],
+            m,
+            d,
+            _ll2,
+            _bl2,
+            b.ln2.eps() as f32,
+        );
+        exec::q8_exec(&b.w1, &ws.h2[..m * d], m, d, &mut ws.w1f[..m * ffn], &mut ws.lhs)?;
+        exec::gelu_fast_rows(&mut ws.w1f[..m * ffn]);
+        exec::q8_exec(&b.w2, &ws.w1f[..m * ffn], m, ffn, &mut ws.w2o[..m * d], &mut ws.lhs)?;
+        exec::add_rows(&mut ws.x[..m * d], &ws.w2o[..m * d]);
+
+        // Pass-end gate: x = x0 + (x - u) * gate (f32 cast pinned
+        // bit-identical to candle's f64-scalar mul by `gate_scalar_semantics`).
+        if p >= 0 && (l + 1 == na || apps[l + 1].pass != p) {
+            let gate = bb.loop_gate[p as usize];
+            for i in 0..m * d {
+                ws.x[i] = ws.x0[i] + (ws.x[i] - ws.u[i]) * (gate as f32);
+            }
+        }
+    }
+
+    // Readout: last row of each branch → ln → zproj (f32 matmul stays on
+    // candle — one small call per branch, bit-identical by construction).
+    crate::cpu_f32_slice!(_lg, _ll, bb.ln.weight());
+    crate::cpu_f32_slice!(_bg, _bl, bb.ln.bias().expect("ln bias"));
+    let eps = bb.ln.eps() as f32;
+    let zt = bb.zproj.t()?;
+    let mut lnbuf = vec![0.0f32; d];
+    exec::ln_rows(&ws.x[(m_c - 1) * d..m_c * d], &mut lnbuf, 1, d, _ll, _bl, eps);
+    let lt = Tensor::from_slice(&lnbuf, (1, d), device)?;
+    let z_c = lt.matmul(&zt)?;
+    c.n_past += m_c;
+    let mut lnbuf_v = vec![0.0f32; d];
+    exec::ln_rows(&ws.x[(m - 1) * d..m * d], &mut lnbuf_v, 1, d, _ll, _bl, eps);
+    let lt_v = Tensor::from_slice(&lnbuf_v, (1, d), device)?;
+    let z_v = lt_v.matmul(&zt)?;
+    v.n_past += m_v;
+    Ok((z_c, z_v))
+}
+
+/// Fused attention for one branch straight onto the cache storages, writing
+/// into a caller-owned workspace slice (no per-call allocation).
+fn fused_attn_exec(
+    bb: &Backbone,
+    br: &Branch,
+    l: usize,
+    q: &[f32],
+    q_off: usize,
+    n: usize,
+    n_kv: usize,
+    scale: f64,
+    d: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let heads = bb.hp.heads;
+    let dh = bb.hp.d / heads;
+    crate::cpu_f32_slice!(_kg, k_flat, &br.k[l]);
+    crate::cpu_f32_slice!(_vg, v_flat, &br.v[l]);
+    super::attn::fused_attn(
+        q,
+        q_off,
+        n,
+        k_flat,
+        v_flat,
+        heads,
+        dh,
+        br.cap,
+        n_kv,
+        n_kv - n,
+        scale as f32,
+        out,
+    );
+    Ok(())
+}
+
 pub fn forward_pair(
     bb: &Backbone,
     c: &mut Branch,

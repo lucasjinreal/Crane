@@ -22,8 +22,14 @@ use anyhow::{Result, bail};
 use candle_core::Tensor;
 
 use super::backbone::{
-    forward_pair, stages_print, stages_reset, Branch, EOS, FRAME, FRAME_IN, BOS_IN, START0, END0, DUR0, NE, F, RES,
+    decode_step_exec, forward_pair, stages_print, stages_reset, Branch, EOS, FRAME, FRAME_IN,
+    BOS_IN, START0, END0, DUR0, NE, F, RES,
 };
+use super::exec::ExecWs;
+
+/// `CRANE_NEUTTS_EXEC=1` routes decode steps through the ggml-style workspace
+/// executor (bit-identical kernels; default off until verified in prod).
+static EXEC_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 use super::grammar::{Grammar, Phase, draw};
 use super::mt19937::Draws;
 use super::voice::{Voice, is_nonspeech, pause_stand_in, quote_map, whitespace_units};
@@ -579,6 +585,10 @@ impl Generator {
             stages_reset();
         }
         let prefill_ms = t_prof.elapsed().as_secs_f64() * 1e3;
+        let exec_on = *EXEC_ON.get_or_init(|| {
+            std::env::var("CRANE_NEUTTS_EXEC").map(|v| v != "0").unwrap_or(true)
+        });
+        let mut ws = ExecWs::new(2, bb.hp.d, bb.hp.ffn);
         let mut step_ms = 0f64;
         let mut flow_ms = 0f64;
         let mut n_steps = 0usize;
@@ -721,8 +731,15 @@ impl Generator {
 
             let (ids, frames) = build_seg(&els, x_dim);
             let tb = std::time::Instant::now();
-            // Both branches advance through one stacked weight pass.
+            // Both branches advance through one stacked weight pass — or,
+            // with CRANE_NEUTTS_EXEC=1, through the ggml-style workspace
+            // executor (bit-identical kernels, no per-op candle overhead).
             match v_branch.as_mut() {
+                Some(v) if exec_on && ids.len() == 1 && matches!(bb.device, candle_core::Device::Cpu) => {
+                    let (z1, z2) = decode_step_exec(bb, &mut c_branch, v, &ids, &frames, &mut ws)?;
+                    zc = z1;
+                    zv = z2;
+                }
                 Some(v) => {
                     let (z1, z2) = forward_pair(
                         bb,

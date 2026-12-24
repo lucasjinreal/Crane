@@ -135,6 +135,15 @@ fn packed_gemv_serial(blocks: &[BlockQ8_0], n: usize, k: usize, x: &[f32], dst: 
 }
 
 impl Q8Linear {
+    /// Packed q8_0 weight view for the exec path: `(blocks, n, k)` on CPU,
+    /// `None` for dense/other-device backends.
+    pub fn packed(&self) -> Option<(&[BlockQ8_0], usize, usize)> {
+        match &self.backend {
+            Q8Backend::Packed { blocks, n, k } => Some((blocks.as_slice(), *n, *k)),
+            Q8Backend::Dense { .. } => None,
+        }
+    }
+
     /// Build from a GGUF q8_0 tensor. CPU keeps the packed blocks (ggml's own
     /// dot-product scheme via `k_quants`); other devices dequantize to f32
     /// (ggml-exact `qs * f16_to_f32(d)`) and round-trip activations instead.

@@ -26,6 +26,12 @@ use super::q8avx::q8_dot4;
 /// `d = amax / 127`, `id = d != 0 ? 1/d : 0`, `d` stored as f16,
 /// `qs = roundf(x * id)`.
 fn quantize_lhs(x: &[f32], m: usize, k: usize) -> Vec<BlockQ8_0> {
+    let mut out = Vec::new();
+    quantize_lhs_into(x, m, k, &mut out);
+    out
+}
+
+fn quantize_lhs_into(x: &[f32], m: usize, k: usize, out: &mut Vec<BlockQ8_0>) {
     let kb = k / 32;
     // Build through a byte buffer: `BlockQ8_0`'s fields are pub(crate), but
     // its layout is { f16 d; [i8; 32] qs } (34 B, asserted in candle), the
@@ -47,14 +53,14 @@ fn quantize_lhs(x: &[f32], m: usize, k: usize) -> Vec<BlockQ8_0> {
             }
         }
     }
-    let mut blocks = Vec::with_capacity(m * kb);
+    out.clear();
+    out.reserve(m * kb);
     for chunk in buf.chunks_exact(34) {
         // SAFETY: `chunk` is exactly one 34-byte block; BlockQ8_0 is a plain
         // POD of that layout with no padding surprises (size asserted in
         // candle) and no Drop.
-        blocks.push(unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const BlockQ8_0) });
+        out.push(unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const BlockQ8_0) });
     }
-    blocks
 }
 
 struct QJob<'a> {
@@ -105,13 +111,30 @@ pub fn matmul_packed(
     blocks: &[BlockQ8_0],
     dst: &mut [f32],
 ) {
+    let mut lhs = Vec::new();
+    matmul_packed_into(m, k, n, x, blocks, dst, &mut lhs);
+}
+
+/// Same as [`matmul_packed`] but quantizes the lhs into a caller-owned
+/// scratch buffer (reused across calls — the executor's per-step gemvs would
+/// otherwise allocate ~96 Vecs per step).
+pub fn matmul_packed_into(
+    m: usize,
+    k: usize,
+    n: usize,
+    x: &[f32],
+    blocks: &[BlockQ8_0],
+    dst: &mut [f32],
+    lhs: &mut Vec<BlockQ8_0>,
+) {
     debug_assert!(k % 32 == 0 && n % 4 == 0);
     let kb = k / 32;
-    let lhs = quantize_lhs(x, m, k);
+    lhs.clear();
+    quantize_lhs_into(x, m, k, lhs);
     let quads = n / 4;
     let chunk = (quads / (pool::pool().threads() * 2)).max(1);
     let job = QJob {
-        lhs: &lhs,
+        lhs: lhs.as_slice(),
         w: blocks,
         m,
         kb,

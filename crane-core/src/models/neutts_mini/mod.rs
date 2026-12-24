@@ -70,6 +70,7 @@ pub mod grammar;
 pub mod mt19937;
 #[cfg(feature = "cuda")]
 mod cukern;
+pub mod exec;
 pub mod q8;
 mod q8avx;
 #[cfg(target_arch = "x86_64")]

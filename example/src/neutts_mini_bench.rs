@@ -7,6 +7,13 @@ use crane_core::models::neutts_mini::{Backbone, Decoder, NeuTtsMini};
 use crane_core::candle_core::{DType, Device, Tensor};
 use crane_core::candle_core::quantized::k_quants::{self, BlockQ8_0, GgmlType};
 
+fn rnd2(seed: &mut u64) -> f32 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*seed >> 33) as f32 / 9223372036854775.808 - 1.0
+}
+
 fn main() -> Result<()> {
     let dir = std::path::Path::new("checkpoints/neutts-mini-1");
     let dev = Device::Cpu;
@@ -58,6 +65,44 @@ fn main() -> Result<()> {
             }
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             println!("k_quants q8_0 [{m},{k}]x[{k},{n}] x{iters}: {us:.1} us/call");
+        }
+    }
+
+    // 0b2. q8pool (spin-pool driver) vs k_quants at decode/gemm shapes.
+    {
+        use crane_core::models::neutts_mini::q8pool::matmul_packed_into;
+        let mut seed = 0xC0FFEEu64;
+        for &(m, k, n) in &[
+            (1usize, 512usize, 1536usize),
+            (2, 512, 1536),
+            (2, 2048, 512),
+            (2, 512, 2048),
+        ] {
+            let kb = k / 32;
+            let mut blocks = vec![BlockQ8_0::zeros(); n * kb];
+            for c in 0..n {
+                let row: Vec<f32> = (0..k).map(|_| rnd2(&mut seed)).collect();
+                <BlockQ8_0 as GgmlType>::from_float(&row, &mut blocks[c * kb..(c + 1) * kb]);
+            }
+            let x: Vec<f32> = (0..m * k).map(|_| rnd2(&mut seed)).collect();
+            let mut a = vec![0f32; m * n];
+            let mut b = vec![0f32; m * n];
+            let mut scratch = Vec::new();
+            let iters = 300;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                k_quants::matmul((m, k, n), &x, &blocks, &mut a).unwrap();
+                std::hint::black_box(&a);
+            }
+            let kq = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                matmul_packed_into(m, k, n, &x, &blocks, &mut b, &mut scratch);
+                std::hint::black_box(&b);
+            }
+            let qp = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(a, b, "q8pool vs k_quants mismatch");
+            println!("gemv [{m},{k}]x[{k},{n}]: k_quants {kq:.1} us | q8pool {qp:.1} us");
         }
     }
 
