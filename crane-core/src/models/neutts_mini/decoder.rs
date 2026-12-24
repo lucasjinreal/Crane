@@ -27,6 +27,19 @@ struct Conv {
     w: Tensor, // [k, cout, cin]
     b: Tensor, // [cout]
     dil: usize,
+    /// `[k*cin, cout]` — `w` permuted to `(j, c), co` and flattened, computed
+    /// once at load so `conv1d` is a single matmul over an im2col'd input
+    /// instead of `k` matmul+add dispatches. The decoder sits downstream of
+    /// the token stream, so its float accumulation order is not alignment-
+    /// bound — only the audio has to stay correct.
+    wmat: Tensor,
+}
+
+fn conv_wmat(w: &Tensor) -> Result<Tensor> {
+    let k = w.dim(0)?;
+    let cout = w.dim(1)?;
+    let cin = w.dim(2)?;
+    Ok(w.permute((0, 2, 1))?.reshape((k * cin, cout))?)
 }
 
 #[derive(Clone)]
@@ -122,23 +135,23 @@ fn snake(x: &Tensor, alpha: &Tensor, inv: &Tensor) -> Result<Tensor> {
 /// Causal-ish 1D conv with a left history: `y[t] = Σ_j W[j]·e[t + j·dil]`,
 /// `e = [hist; x]`. Returns the output and the new history (last `(k-1)·dil`
 /// rows of `x`).
-fn conv1d(hist: &Tensor, x: &Tensor, w: &Tensor, b: &Tensor, dil: usize) -> Result<(Tensor, Tensor)> {
-    let k = w.dim(0)?;
-    let hr = (k - 1) * dil;
+fn conv1d(hist: &Tensor, x: &Tensor, conv: &Conv) -> Result<(Tensor, Tensor)> {
+    let k = conv.w.dim(0)?;
+    let hr = (k - 1) * conv.dil;
     let e = if hr > 0 {
         Tensor::cat(&[hist, x], 0)?
     } else {
         x.clone()
     };
     let t = x.dim(0)?;
-    let cout = w.dim(1)?;
-    let mut y = Tensor::zeros((t, cout), DType::F32, &x.device())?;
+    // im2col: row i = [e[i·dil, :], e[(i+1)·dil, :], ...] gathered per j,
+    // then ONE matmul against the load-time-permuted weights.
+    let mut parts = Vec::with_capacity(k);
     for j in 0..k {
-        let wj = w.i(j)?.t()?; // [cin, cout]
-        let ej = e.narrow(0, j * dil, t)?;
-        y = (y + ej.matmul(&wj)?)?;
+        parts.push(e.narrow(0, j * conv.dil, t)?);
     }
-    y = y.broadcast_add(b)?;
+    let cols = Tensor::cat(&parts, 1)?; // [t, k*cin]
+    let y = cols.matmul(&conv.wmat)?.broadcast_add(&conv.b)?;
     // New history = last `(k-1)·dil` rows of the concatenated input `e`
     // (which may be longer than `x` when `x` is shorter than the history).
     let new_hist = if hr > 0 {
@@ -238,6 +251,7 @@ impl Decoder {
                         inv: t(&format!("st{s}.res{u}.a1.inv"))?,
                     },
                     c1: Conv {
+                        wmat: conv_wmat(&c1w)?,
                         w: c1w,
                         b: t(&format!("st{s}.res{u}.conv1.bias"))?,
                         dil,
@@ -265,13 +279,17 @@ impl Decoder {
             cin = cout;
         }
 
+        let conv0_w = t("conv0.weight")?;
         let conv0 = Conv {
-            w: t("conv0.weight")?,
+            wmat: conv_wmat(&conv0_w)?,
+            w: conv0_w,
             b: t("conv0.bias")?,
             dil: 1,
         };
+        let out_conv_w = t("out.conv.weight")?;
         let out_conv = Conv {
-            w: t("out.conv.weight")?,
+            wmat: conv_wmat(&out_conv_w)?,
+            w: out_conv_w,
             b: t("out.conv.bias")?,
             dil: 1,
         };
@@ -369,12 +387,11 @@ impl Decoder {
         let mut off = 0usize;
         let mut remaining = n;
         while remaining > 0 {
-            let full = Self::cached(st) == self.window - 1;
-            let k = if full {
-                remaining.min(TF_FRAMES)
-            } else {
-                1
-            };
+            // Batch from the start: the transformer's window mask and the
+            // overlap-add tails all handle n > 1 (the k>1 path already runs
+            // for long sentences once the cache fills), and per-call candle
+            // op overhead dominated at k=1 (~3-4 ms/frame).
+            let k = remaining.min(TF_FRAMES);
             let x = self.transformer(st, &inp[off * self.d..(off + k) * self.d], k)?;
             let audio = self.seanet(st, &x, k)?;
             out.extend_from_slice(&audio);
@@ -486,13 +503,7 @@ impl Decoder {
     /// samples in [-1, 1].
     fn seanet(&self, st: &mut State, x: &Tensor, _n: usize) -> Result<Vec<f32>> {
         let mut hi = 0usize;
-        let (mut y, h) = conv1d(
-            &st.hist[hi],
-            x,
-            &self.conv0.w,
-            &self.conv0.b,
-            self.conv0.dil,
-        )?;
+        let (mut y, h) = conv1d(&st.hist[hi], x, &self.conv0)?;
         st.hist[hi] = h;
         hi += 1;
 
@@ -516,7 +527,7 @@ impl Decoder {
 
             for r in &stage.res {
                 let yr = snake(&y, &r.a1.alpha, &r.a1.inv)?;
-                let (yr, h) = conv1d(&st.hist[hi], &yr, &r.c1.w, &r.c1.b, r.c1.dil)?;
+                let (yr, h) = conv1d(&st.hist[hi], &yr, &r.c1)?;
                 st.hist[hi] = h;
                 hi += 1;
                 let yr = snake(&yr, &r.a2.alpha, &r.a2.inv)?;
@@ -525,13 +536,7 @@ impl Decoder {
         }
 
         y = snake(&y, &self.out_act.alpha, &self.out_act.inv)?;
-        let (audio, h) = conv1d(
-            &st.hist[hi],
-            &y,
-            &self.out_conv.w,
-            &self.out_conv.b,
-            self.out_conv.dil,
-        )?;
+        let (audio, h) = conv1d(&st.hist[hi], &y, &self.out_conv)?;
         st.hist[hi] = h;
         let audio = audio.tanh()?;
         Ok(audio.flatten_all()?.to_vec1::<f32>()?)
