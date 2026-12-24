@@ -30,6 +30,22 @@ use candle_core::quantized::k_quants::{self, BlockQ8_0};
 use candle_core::quantized::QTensor;
 use candle_core::{D, DType, Device, Module, Result, Tensor};
 
+#[cfg(feature = "cuda")]
+use super::cukern::q8_roundtrip as q8_roundtrip_cuda;
+
+/// ggml-exact activation round trip: fused kernel on CUDA, op chain elsewhere.
+fn roundtrip_act(x: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dtype() == DType::F32 {
+        if let Ok((_, k)) = x.dims2() {
+            if k % 32 == 0 {
+                return q8_roundtrip_cuda(x);
+            }
+        }
+    }
+    q8_act_roundtrip(x)
+}
+
 /// ggml-exact Q8_0 quantize→dequantize round trip for activations.
 ///
 /// Bit-identical to ggml's `quantize_row_q8_0_ref` followed by
@@ -128,7 +144,7 @@ impl Module for Q8Linear {
                 Ok(Tensor::from_vec(dst, (m, *n), &Device::Cpu)?)
             }
             Q8Backend::Dense { w } => {
-                let xr = q8_act_roundtrip(xs)?;
+                let xr = roundtrip_act(xs)?;
                 xr.matmul(w)
             }
         }

@@ -68,6 +68,8 @@ pub mod frontend;
 pub mod generate;
 pub mod grammar;
 pub mod mt19937;
+#[cfg(feature = "cuda")]
+mod cukern;
 pub mod q8;
 pub mod tokenizer;
 pub mod voice;

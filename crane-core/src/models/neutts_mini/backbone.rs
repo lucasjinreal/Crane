@@ -405,6 +405,11 @@ impl Backbone {
     pub fn rope(&self, x: &Tensor, pos: &Tensor) -> Result<Tensor> {
         let dh = x.dim(2)?;
         let half = dh / 2;
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda() && x.dtype() == DType::F32 && pos.dtype() == DType::U32 {
+            // Fused single-launch kernel; bit-identical to the chain below.
+            return Ok(super::cukern::rope_split_half(x, &self.rope_cos, &self.rope_sin, pos)?);
+        }
         let c = self.rope_cos.index_select(pos, 0)?.unsqueeze(1)?; // [n, 1, half]
         let s = self.rope_sin.index_select(pos, 0)?.unsqueeze(1)?;
         let x1 = x.narrow(2, 0, half)?;
@@ -521,6 +526,11 @@ pub fn rmsnorm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
 /// The reference's fast tanh-GELU (quantized models use the sigmoid form):
 /// `v / (1 + exp(-2 * beta * (v + kappa v³)))`.
 pub(crate) fn gelu_fast(x: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dtype() == DType::F32 {
+        // Fused single-launch kernel; bit-identical to the chain below.
+        return Ok(super::cukern::gelu_fast(x)?);
+    }
     const BETA: f64 = 1.41421356237309504880f64 * 1.12837916709551257390f64 * 0.5;
     const KAPPA: f64 = 0.044715;
     let cube = x.broadcast_mul(x)?.broadcast_mul(x)?;
@@ -651,19 +661,17 @@ impl Branch {
         let pos_t = Tensor::from_vec(pos, (n,), device)?;
 
         let n_kv = self.n_past + n;
-        // The mask spans the whole cache capacity; columns ≥ n_kv stay -inf so
-        // the attention can use the full (contiguous) cache tensors.
-        let cap = self.cap;
-        let mut maskv = vec![f32::NEG_INFINITY; n * cap];
+        // The engine only ever views the n_kv valid cache columns in attention
+        // (`ggml_view_3d(kl, dh, n_kv, H, ...)`); matmul/softmax over the full
+        // capacity wastes O(cap) per app (cap can be ~4x the real length).
+        let mut maskv = vec![f32::NEG_INFINITY; n * n_kv];
         for i in 0..n {
-            for j in 0..n_kv {
-                if j <= self.n_past + i {
-                    maskv[i * cap + j] = 0.0;
-                }
+            for j in 0..=self.n_past + i {
+                maskv[i * n_kv + j] = 0.0;
             }
         }
-        let mask = Tensor::from_slice(&maskv, (n, cap), device)?;
-        let mask = mask.unsqueeze(0)?; // [1, n, cap]
+        let mask = Tensor::from_slice(&maskv, (n, n_kv), device)?;
+        let mask = mask.unsqueeze(0)?; // [1, n, n_kv]
         let scale = 1.0f64 / (dh as f64).sqrt();
 
         let apps = &bb.schedule;
@@ -796,8 +804,16 @@ impl Branch {
             }, (heads, n, dh), device)?;
             self.v[l].scatter_set(&idxv2, &v_t, 1)?;
 
-            let k_cache = &self.k[l]; // [H, dh, cap] contiguous
-            let v_cache = &self.v[l]; // [H, cap, dh] contiguous
+            let k_cache = self.k[l].narrow(2, 0, n_kv)?; // [H, dh, n_kv] view
+            let v_cache = self.v[l].narrow(1, 0, n_kv)?; // [H, n_kv, dh] view
+            // candle's matmul on non-CPU devices requires contiguous operands;
+            // the narrowed views are strided (row stride = cap). Copying is
+            // ~0.4 MB/app there — negligible; CPU handles strides natively.
+            let (k_cache, v_cache) = if matches!(device, Device::Cpu) {
+                (k_cache, v_cache)
+            } else {
+                (k_cache.contiguous()?, v_cache.contiguous()?)
+            };
             let scores = (q.matmul(&k_cache)? * scale)?;
             let scores = scores.broadcast_add(&mask)?;
             let pr = softmax_last(&scores)?;
