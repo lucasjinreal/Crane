@@ -10,6 +10,7 @@ This directory contains simple, user-friendly examples showing how to use the Cr
 - `chat_cli.rs`: Interactive multi-turn chat REPL — `--model-type` selects the backend (`qwen25`, `qwen3`, `qwen35` (default), `hunyuan`, `minicpm5`)
 - `hunyuan_simple.rs`: Hunyuan Dense model inference
 - `ornith_tools.rs`: Ornith (Qwen3.5-arch) tool-calling demo — chat-template `tool_call`/`tool` turns
+- `qwen4_exp_simple.rs`: greedy generation with a `qwen4exp` GGUF — **Qwen4-35B-A3B** ([unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)) or Qwen3.8-Flash-Next. Pass the first shard; the n-gram table in the second shard is found next to it and copied into RAM when it fits (`CRANE_PLE_RAM=auto|1|0`). Uses SYCL when built with `--features sycl`, otherwise CUDA if available, else CPU. `MAX_NEW_TOKENS` (default 128) caps the output
 
 ### Audio Examples
 - `asr_simple.rs`: Automatic Speech Recognition — transcribe audio to text (requires ONNX feature)
@@ -111,6 +112,14 @@ cargo run --bin kugelaudio_simple --release --features cuda -- \
 cargo run --bin kugelaudio_simple --release --features metal -- \
     checkpoints/kugelaudio-0-open --tokenizer checkpoints/kugelaudio-0-open/tokenizer.json \
     "Text to speak" --quant q4_0
+
+# Qwen4-35B-A3B (two-shard GGUF; fetch with
+# `./data/crane-model-download --model qwen4-35b-a3b-gguf --path ~/models`).
+# Pass the first shard. ~21 tok/s decode on an Intel Arc Pro B70 (SYCL).
+cargo run --bin qwen4_exp_simple --release --features sycl -- \
+    ~/models/llm/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    "Write a Rust function that reverses a string."
+# Same binary on NVIDIA: --features cuda. Longer output: MAX_NEW_TOKENS=512 cargo run ...
 
 # MiniCPM5-1B chat (interactive REPL) — safetensors dir or a bare .gguf file both work
 cargo run --bin chat_cli --release -- -m /path/to/MiniCPM5-1B --model-type minicpm5

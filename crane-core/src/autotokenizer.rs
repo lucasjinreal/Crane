@@ -342,6 +342,26 @@ fn rewrite_python_str_methods(template: &str) -> String {
     out
 }
 
+/// Rewrite transformers' `{% generation %}` / `{% endgeneration %}` (a
+/// Jinja extension marking assistant tokens for training masks, used e.g. by
+/// the Qwen4 template) into an always-true `if`, which renders the body
+/// unchanged as transformers does. The tag delimiters and their `-`
+/// whitespace-control markers are kept, so trimming stays identical.
+fn rewrite_generation_blocks(template: &str) -> String {
+    static TAG: std::sync::LazyLock<fancy_regex::Regex> = std::sync::LazyLock::new(|| {
+        fancy_regex::Regex::new(r"(\{%-?\s*)(end)?generation(\s*-?%\})").expect("valid regex")
+    });
+    TAG.replace_all(template, |c: &fancy_regex::Captures<'_, str>| {
+        let keyword = if c.get(2).is_some() {
+            "endif"
+        } else {
+            "if true"
+        };
+        format!("{}{keyword}{}", &c[1], &c[3])
+    })
+    .into_owned()
+}
+
 /// Rewrite `.split(SEP)[N]` to ` | split(SEP) | first/last`.
 /// Handles `[0]` → `| first` and `[-1]` → `| last`.
 fn rewrite_split_index(template: &str) -> String {
@@ -500,7 +520,7 @@ impl AutoTokenizer {
         })?;
         // Rewrite Python-style method calls to minijinja filter syntax.
         // e.g. `content.startswith('x')` → `content | startswith('x')`
-        let template_str = rewrite_python_str_methods(template_str);
+        let template_str = rewrite_generation_blocks(&rewrite_python_str_methods(template_str));
 
         let mut env = minijinja::Environment::new();
         // Register Python-compatible builtins (tojson, namespace, etc.)
@@ -608,8 +628,9 @@ impl AutoTokenizer {
             },
         );
 
-        env.add_template("default", &template_str).unwrap();
-        let tmpl = env.get_template("default").unwrap();
+        // A template this engine cannot parse fails the request, not the process.
+        env.add_template("default", &template_str)?;
+        let tmpl = env.get_template("default")?;
         let eos = if let Some(eos) = &self.config.eos_token {
             match eos {
                 Token::String(realeos) => realeos,
@@ -737,6 +758,21 @@ mod tests {
             enable_thinking,
             reasoning_effort,
         )
+    }
+
+    /// The Qwen4 template wraps assistant turns in transformers'
+    /// `{% generation %}` extension tag; it renders its body unchanged, with
+    /// the `-` markers still trimming whitespace.
+    #[test]
+    fn generation_tag_renders_its_body() {
+        let template = "a\n  {%- generation -%}\n  b\n  {%- endgeneration %}c{% generation %}d{% endgeneration %}";
+        assert_eq!(render_with(template, None), "abcd");
+    }
+
+    /// A template the engine cannot parse is a request error, not a panic.
+    #[test]
+    fn unparsable_template_is_an_error() {
+        assert!(render_full("{% frobnicate %}", None, None).is_err());
     }
 
     /// `None` must leave the variable UNDEFINED, not set it to `none` — Jinja

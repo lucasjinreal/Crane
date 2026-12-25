@@ -1,5 +1,6 @@
-//! The fused path of `GatedDeltaNet` (CUDA: `gdn_fused.cu`, bf16; Metal:
-//! `gdn_fused.metal`, f16 and bf16) against the op-by-op chain it replaces:
+//! The fused path of `GatedDeltaNet` (CUDA: `gdn_fused.cu`, bf16 where the GPU
+//! has it and f16; Metal: `gdn_fused.metal`, f16 and bf16) against the
+//! op-by-op chain it replaces, for both output gates (silu, sigmoid):
 //! same layer output, same conv / recurrent / checkpoint state, for several
 //! lengths, head groupings and checkpoint splits. On Metal the reference is
 //! the fully portable chain, per-timestep recurrence included.
@@ -12,12 +13,14 @@ use crane_core::candle_core::{DType, Device, Result, Tensor};
 use crane_core::candle_nn::VarBuilder;
 use crane_core::ops::gdn::{
     GateActivation, GatedDeltaNet, GdnConfig, GdnDims, GdnInputProjectionKind, GdnLayerCache,
+    VHeadOrder,
 };
 
 struct Cfg {
     hidden: usize,
     k_heads: usize,
     v_heads: usize,
+    act: GateActivation,
 }
 
 impl GdnConfig for Cfg {
@@ -43,16 +46,40 @@ impl GdnConfig for Cfg {
         self.v_heads
     }
     fn output_gate_activation(&self) -> Result<GateActivation> {
-        Ok(GateActivation::Silu)
+        Ok(self.act)
     }
 }
 
-/// The GPU this build targets and the activation dtypes its fused path takes.
+/// The GPU this build targets and the activation dtypes its fused path takes
+/// (bf16 only where the GPU has bf16 kernels, sm_80+).
 fn gpu() -> (Device, &'static [DType]) {
     #[cfg(feature = "cuda")]
-    return (Device::new_cuda(0).unwrap(), &[DType::BF16]);
+    {
+        let dev = Device::new_cuda(0).unwrap();
+        let dtypes: &[DType] = if bf16_gpu(&dev) {
+            &[DType::BF16, DType::F16]
+        } else {
+            &[DType::F16]
+        };
+        return (dev, dtypes);
+    }
     #[cfg(not(feature = "cuda"))]
     (Device::new_metal(0).unwrap(), &[DType::F16, DType::BF16])
+}
+
+/// Whether `dev` can run the bf16-only tests below; prints why it skips one.
+#[cfg(feature = "cuda")]
+fn bf16_gpu(dev: &Device) -> bool {
+    crane_core::utils::cuda_has_bf16(dev)
+}
+
+#[cfg(feature = "cuda")]
+fn skip_without_bf16(dev: &Device) -> bool {
+    let skip = !bf16_gpu(dev);
+    if skip {
+        println!("skipped: this GPU has no bf16 kernels (pre-sm_80)");
+    }
+    skip
 }
 
 fn rand(dev: &Device, shape: &[usize], std: f64) -> Tensor {
@@ -162,6 +189,9 @@ fn cuda_default_fla_state_and_decode() {
         unsafe { std::env::remove_var(name) };
     }
     let (dev, _) = gpu();
+    if skip_without_bf16(&dev) {
+        return;
+    }
     for (v_heads, order) in [
         (4, crane_core::ops::gdn::VHeadOrder::Interleaved),
         (8, crane_core::ops::gdn::VHeadOrder::Interleaved),
@@ -171,6 +201,7 @@ fn cuda_default_fla_state_and_decode() {
             hidden: 512,
             k_heads: 4,
             v_heads,
+            act: GateActivation::Silu,
         };
         let (gdn, mut dims) = layer(&dev, &cfg, DType::BF16);
         dims.v_head_order = order;
@@ -234,6 +265,7 @@ fn cuda_default_fla_state_and_decode() {
         hidden: 512,
         k_heads: 4,
         v_heads: 4,
+        act: GateActivation::Silu,
     };
     assert!(
         !GdnLayerCache::new(&cfg, DType::BF16, &dev)
@@ -276,64 +308,81 @@ fn diff(a: &Tensor, b: &Tensor) -> (usize, usize, f32) {
 #[ignore = "needs a CUDA or Metal GPU"]
 fn fused_matches_op_chain() {
     let (dev, dtypes) = gpu();
+    // Metal fuses only the silu gate; sigmoid layers take the op chain there.
+    #[cfg(feature = "cuda")]
+    let gates = [GateActivation::Silu, GateActivation::Sigmoid];
+    #[cfg(not(feature = "cuda"))]
+    let gates = [GateActivation::Silu];
     for &dt in dtypes {
-        for cfg in [
-            Cfg {
+        for (v_heads, act) in [4, 8]
+            .into_iter()
+            .flat_map(|v| gates.iter().map(move |&a| (v, a)))
+        {
+            let cfg = Cfg {
                 hidden: 512,
                 k_heads: 4,
-                v_heads: 4,
-            },
-            Cfg {
-                hidden: 512,
-                k_heads: 4,
-                v_heads: 8,
-            },
-        ] {
-            let (gdn, dims) = layer(&dev, &cfg, dt);
-            // A realistic non-zero state: run a prefix through the op chain first.
-            let mut base = GdnLayerCache::new(&cfg, dt, &dev).unwrap();
-            let prefix = rand(&dev, &[1, 11, cfg.hidden], 1.0).to_dtype(dt).unwrap();
-            let (_, warmed) = run(&gdn, &dims, &prefix, &base, None, false);
-            base = warmed;
+                v_heads,
+                act,
+            };
+            for order in [VHeadOrder::Interleaved, VHeadOrder::Chunked] {
+                // GGUF checkpoints keep value heads in chunked order; both paths
+                // read the order from `dims`, so the comparison holds for either.
+                let (gdn, dims) = layer(&dev, &cfg, dt);
+                let dims = dims.with_v_head_order(order);
+                // A realistic non-zero state: run a prefix through the op chain first.
+                let mut base = GdnLayerCache::new(&cfg, dt, &dev).unwrap();
+                let prefix = rand(&dev, &[1, 11, cfg.hidden], 1.0).to_dtype(dt).unwrap();
+                let (_, warmed) = run(&gdn, &dims, &prefix, &base, None, false);
+                base = warmed;
 
-            for (seq, split) in [
-                (1usize, None),
-                (2, None),
-                (7, None),
-                (20, None),
-                (20, Some(1)),
-                (20, Some(5)),
-                (16, Some(15)),
-                (3, Some(2)),
-            ] {
-                let x = rand(&dev, &[1, seq, cfg.hidden], 1.0).to_dtype(dt).unwrap();
-                let (ya, ca) = run(&gdn, &dims, &x, &base, split, false);
-                let (yb, cb) = run(&gdn, &dims, &x, &base, split, true);
-                let (yd, yn, ymax) = diff(&ya, &yb);
-                let (cd, cn, cmax) = diff(&ca.conv_state, &cb.conv_state);
-                let (rd, rn, rmax) = diff(&ca.recurrent_state, &cb.recurrent_state);
-                println!(
-                    "{dt:?} v_heads {} S={seq:<2} split={split:?}: out {yd}/{yn} (max {ymax:.3e}) | conv {cd}/{cn} (max {cmax:.1e}) | state {rd}/{rn} (max {rmax:.1e})",
-                    cfg.v_heads
-                );
-                if let (Some((cc_a, rc_a)), Some((cc_b, rc_b))) = (&ca.checkpoint, &cb.checkpoint) {
-                    let (d1, n1, m1) = diff(cc_a, cc_b);
-                    let (d2, n2, m2) = diff(rc_a, rc_b);
+                for (seq, split) in [
+                    (1usize, None),
+                    (2, None),
+                    (7, None),
+                    (20, None),
+                    (20, Some(1)),
+                    (20, Some(5)),
+                    (16, Some(15)),
+                    (3, Some(2)),
+                ] {
+                    let x = rand(&dev, &[1, seq, cfg.hidden], 1.0).to_dtype(dt).unwrap();
+                    let (ya, ca) = run(&gdn, &dims, &x, &base, split, false);
+                    let (yb, cb) = run(&gdn, &dims, &x, &base, split, true);
+                    let (yd, yn, ymax) = diff(&ya, &yb);
+                    let (cd, cn, cmax) = diff(&ca.conv_state, &cb.conv_state);
+                    let (rd, rn, rmax) = diff(&ca.recurrent_state, &cb.recurrent_state);
                     println!(
-                        "      checkpoint: conv {d1}/{n1} (max {m1:.1e}) | state {d2}/{n2} (max {m2:.1e})"
+                        "{dt:?} {act:?} {order:?} v_heads {} S={seq:<2} split={split:?}: out {yd}/{yn} (max {ymax:.3e}) | conv {cd}/{cn} (max {cmax:.1e}) | state {rd}/{rn} (max {rmax:.1e})",
+                        cfg.v_heads
                     );
-                    assert_eq!(d1, 0, "checkpoint conv state differs");
-                    assert!(m2 < 1e-3, "checkpoint recurrent state differs: {m2}");
-                } else {
-                    assert_eq!(
-                        ca.checkpoint.is_some(),
-                        cb.checkpoint.is_some(),
-                        "checkpoint presence differs"
-                    );
+                    if let (Some((cc_a, rc_a)), Some((cc_b, rc_b))) =
+                        (&ca.checkpoint, &cb.checkpoint)
+                    {
+                        let (d1, n1, m1) = diff(cc_a, cc_b);
+                        let (d2, n2, m2) = diff(rc_a, rc_b);
+                        println!(
+                            "      checkpoint: conv {d1}/{n1} (max {m1:.1e}) | state {d2}/{n2} (max {m2:.1e})"
+                        );
+                        assert_eq!(d1, 0, "checkpoint conv state differs");
+                        assert!(m2 < 1e-3, "checkpoint recurrent state differs: {m2}");
+                    } else {
+                        assert_eq!(
+                            ca.checkpoint.is_some(),
+                            cb.checkpoint.is_some(),
+                            "checkpoint presence differs"
+                        );
+                    }
+                    assert_eq!(cd, 0, "conv state differs");
+                    // A single token takes the same rounding points on both
+                    // paths, so it must match exactly (a reduction-order slip
+                    // shows up here first); longer passes are held to the
+                    // tolerances below.
+                    if seq == 1 {
+                        assert_eq!((yd, rd), (0, 0), "single-token pass differs");
+                    }
+                    assert!(rmax < 1e-3, "recurrent state differs: {rmax}");
+                    assert!(ymax < 0.05, "layer output differs: {ymax}");
                 }
-                assert_eq!(cd, 0, "conv state differs");
-                assert!(rmax < 1e-3, "recurrent state differs: {rmax}");
-                assert!(ymax < 0.05, "layer output differs: {ymax}");
             }
         }
     }
@@ -350,6 +399,7 @@ fn fused_is_faster_per_pass() {
         hidden: 1024,
         k_heads: 16,
         v_heads: 16,
+        act: GateActivation::Silu,
     };
     let (gdn, dims) = layer(&dev, &cfg, dt);
     let base = GdnLayerCache::new(&cfg, dt, &dev).unwrap();
@@ -399,6 +449,7 @@ fn fused_matches_op_chain_with_chunked_recurrence() {
         hidden: 512,
         k_heads: 4,
         v_heads: 8,
+        act: GateActivation::Silu,
     };
     let (gdn, dims) = layer(&dev, &cfg, dt);
     let base = GdnLayerCache::new(&cfg, dt, &dev).unwrap();
@@ -429,6 +480,7 @@ fn prefill_serial_vs_chunked() {
         hidden: 1024,
         k_heads: 16,
         v_heads: 16,
+        act: GateActivation::Silu,
     };
     let (gdn, dims) = layer(&dev, &cfg, dt);
     let base = GdnLayerCache::new(&cfg, dt, &dev).unwrap();
@@ -465,11 +517,15 @@ fn decode_stages_match_across_steps_and_checkpoints() {
     let _env = FlaTestEnv::new();
     use crane_core::ops::gdn::VHeadOrder;
     let (dev, _) = gpu();
+    if skip_without_bf16(&dev) {
+        return;
+    }
     for v_heads in [4, 8] {
         let cfg = Cfg {
             hidden: 512,
             k_heads: 4,
             v_heads,
+            act: GateActivation::Silu,
         };
         let (gdn, mut dims) = layer(&dev, &cfg, DType::BF16);
         for order in [VHeadOrder::Interleaved, VHeadOrder::Chunked] {
@@ -520,11 +576,15 @@ fn fused_f32_decode_matches_op_chain() {
     let _env = FlaTestEnv::new();
     use crane_core::ops::gdn::VHeadOrder;
     let (dev, _) = gpu();
+    if skip_without_bf16(&dev) {
+        return;
+    }
     for v_heads in [4, 8] {
         let cfg = Cfg {
             hidden: 512,
             k_heads: 4,
             v_heads,
+            act: GateActivation::Silu,
         };
         let (gdn, mut dims) = layer(&dev, &cfg, DType::F32);
         for order in [VHeadOrder::Interleaved, VHeadOrder::Chunked] {
@@ -574,6 +634,9 @@ fn fla_prefill_then_fused_decode_matches_reference() -> Result<()> {
     use crane_core::ops::gdn::VHeadOrder;
     let _env = FlaTestEnv::new();
     let (dev, _) = gpu();
+    if skip_without_bf16(&dev) {
+        return Ok(());
+    }
     dev.set_seed(194)?;
     let mut mismatch = 0;
     for (v_heads, order) in [
@@ -585,6 +648,7 @@ fn fla_prefill_then_fused_decode_matches_reference() -> Result<()> {
             hidden: 512,
             k_heads: 4,
             v_heads,
+            act: GateActivation::Silu,
         };
         let (gdn, mut dims) = layer(&dev, &cfg, DType::BF16);
         dims.v_head_order = order;
@@ -696,10 +760,14 @@ impl Drop for FlaTestEnv {
 fn fla_decode_preserves_fallbacks() -> Result<()> {
     let _env = FlaTestEnv::new();
     let (dev, _) = gpu();
+    if skip_without_bf16(&dev) {
+        return Ok(());
+    }
     let cfg = Cfg {
         hidden: 128,
         k_heads: 1,
         v_heads: 1,
+        act: GateActivation::Silu,
     };
     for dtype in [DType::F16, DType::BF16] {
         let (gdn, dims) = layer(&dev, &cfg, dtype);
@@ -718,7 +786,12 @@ fn fla_decode_preserves_fallbacks() -> Result<()> {
         unsafe {
             std::env::set_var("CRANE_GDN_FUSED", "1");
         }
-        assert!(!crane_core::ops::gdn::gdn_fused::supported(&x, &dims));
+        // F16 decode is fused (and must equal the op chain bit for bit); BF16
+        // under `CRANE_GDN_PORTABLE` must fall back to it.
+        assert_eq!(
+            crane_core::ops::gdn::gdn_fused::supported(&x, &dims),
+            dtype == DType::F16
+        );
         let y = gdn.forward(&x, &dims, &mut actual)?;
         for (a, b) in [
             (&y, &expected),

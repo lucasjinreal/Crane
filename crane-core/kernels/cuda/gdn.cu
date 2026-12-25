@@ -207,10 +207,23 @@ extern "C" __global__ void gdn_float_math(
 
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 // Preserve the four-accumulator warp reduction used by Torch's F32 sum
-// after BF16 elementwise squaring under autocast.
-extern "C" __global__ void gdn_l2_bf16_128(
-    const float* x, float* y, unsigned int n, int unused) {
+// after elementwise squaring in the activation dtype under autocast (BF16, or
+// F16 on GPUs without BF16).
+template <typename T>
+__device__ __forceinline__ float l2_round_square(float v);
+template <>
+__device__ __forceinline__ float l2_round_square<__nv_bfloat16>(float v) {
+    return __bfloat162float(__float2bfloat16_rn(v));
+}
+template <>
+__device__ __forceinline__ float l2_round_square<__half>(float v) {
+    return __half2float(__float2half_rn(v));
+}
+
+template <typename T>
+__device__ void gdn_l2_128(const float* x, float* y, unsigned int n) {
     unsigned int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     unsigned int lane = threadIdx.x % 32;
     if (row >= n / 128) return;
@@ -222,7 +235,7 @@ extern "C" __global__ void gdn_l2_bf16_128(
     }
     float partial[4];
     for (int j = 0; j < 4; ++j)
-        partial[j] = __bfloat162float(__float2bfloat16_rn(values[j]*values[j]));
+        partial[j] = l2_round_square<T>(values[j]*values[j]);
     sum = __fadd_rn(__fadd_rn(__fadd_rn(partial[0], partial[1]), partial[2]), partial[3]);
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, offset));
@@ -232,6 +245,16 @@ extern "C" __global__ void gdn_l2_bf16_128(
     for (int j = 0; j < 4; ++j) {
         y[row * 128 + lane + 32 * j] = values[j] * inv;
     }
+}
+
+extern "C" __global__ void gdn_l2_bf16_128(
+    const float* x, float* y, unsigned int n, int unused) {
+    gdn_l2_128<__nv_bfloat16>(x, y, n);
+}
+
+extern "C" __global__ void gdn_l2_f16_128(
+    const float* x, float* y, unsigned int n, int unused) {
+    gdn_l2_128<__half>(x, y, n);
 }
 #endif
 

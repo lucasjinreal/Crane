@@ -888,6 +888,18 @@ impl IQuantExperts {
         self.rows
     }
 
+    /// Input width of one expert.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The raw GGUF bytes, experts outermost (`u8`, on [`Self::device`]).
+    #[must_use]
+    pub fn packed(&self) -> &Tensor {
+        &self.packed
+    }
+
     /// Total raw byte size of the packed GGUF data across all experts. This
     /// is what's actually uploaded/stored, not an
     /// element-count-times-compute-dtype estimate. `cols` is validated in

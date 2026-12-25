@@ -42,7 +42,7 @@ pub fn moe_combine(
         && matches!(y.dtype(), DType::F32 | DType::F16)
         && matches!(out_dtype, DType::F32 | DType::F16)
     {
-        return sycl_impl::moe_combine(y, rows, weights, out_dtype, [tokens, top_k, hidden]);
+        return sycl_impl::moe_combine(y, rows, weights, out_dtype, [tokens, top_k, hidden], None);
     }
 
     // The chain this replaces.
@@ -55,6 +55,51 @@ pub fn moe_combine(
         .broadcast_mul(&weights.to_dtype(DType::F32)?.unsqueeze(D::Minus1)?)?
         .sum(1)?
         .to_dtype(out_dtype)
+}
+
+/// [`moe_combine`] plus a gated shared expert: `combined + shared *
+/// sigmoid(logit)`, with `shared` `[tokens, hidden]` in `out_dtype` and
+/// `logit` `[tokens, 1]` F32 (a column of the router's output). One kernel on
+/// SYCL, where the gate's cast, sigmoid, multiply and add were one launch
+/// each per decoded token and layer; the same rounding either way.
+///
+/// # Errors
+///
+/// Returns an error if the shapes disagree or a kernel fails.
+pub fn moe_combine_shared(
+    y: &Tensor,
+    rows: Option<&Tensor>,
+    weights: &Tensor,
+    out_dtype: DType,
+    shared: &Tensor,
+    logit: &Tensor,
+) -> Result<Tensor> {
+    #[cfg(feature = "sycl")]
+    {
+        let (tokens, top_k) = weights.dims2()?;
+        let hidden = y.dim(1)?;
+        if y.device().is_sycl()
+            && matches!(y.dtype(), DType::F32 | DType::F16)
+            && matches!(out_dtype, DType::F32 | DType::F16)
+            && shared.dtype() == out_dtype
+            && shared.dims() == [tokens, hidden]
+            && logit.dtype() == DType::F32
+            && logit.dims() == [tokens, 1]
+            && rows.map_or(y.dim(0)?, Tensor::elem_count) == tokens * top_k
+        {
+            return sycl_impl::moe_combine(
+                y,
+                rows,
+                weights,
+                out_dtype,
+                [tokens, top_k, hidden],
+                Some((shared, logit)),
+            );
+        }
+    }
+    // The chain this replaces (`SharedExpert::forward` and the add).
+    let gate = candle_nn::ops::sigmoid(&logit.to_dtype(shared.dtype())?)?;
+    moe_combine(y, rows, weights, out_dtype)? + shared.broadcast_mul(&gate)?
 }
 
 #[cfg(feature = "sycl")]
@@ -79,6 +124,9 @@ mod sycl_impl {
             tokens: i32,
             top_k: i32,
             hidden: i32,
+            shared: *const c_void,
+            logit: *const f32,
+            logit_stride: i32,
         ) -> i32;
     }
 
@@ -101,6 +149,7 @@ mod sycl_impl {
         weights: &Tensor,
         out_dtype: DType,
         [tokens, top_k, hidden]: [usize; 3],
+        shared: Option<(&Tensor, &Tensor)>,
     ) -> Result<Tensor> {
         let int = |n: usize| {
             i32::try_from(n).map_err(|_| candle_core::Error::Msg(format!("{n} exceeds i32")))
@@ -119,6 +168,21 @@ mod sycl_impl {
             Some((s, l)) => ptr(s, l.start_offset() * 4, "rows")?.cast::<u32>(),
             None => std::ptr::null(),
         };
+        let shared_out = shared.map(|(o, _)| o.contiguous()).transpose()?;
+        let shared_s = shared_out.as_ref().map(Tensor::storage_and_layout);
+        let shared_ptr = match &shared_s {
+            Some((s, l)) => ptr(s, l.start_offset() * out_dtype.size_in_bytes(), "shared")?,
+            None => std::ptr::null(),
+        };
+        // The logit column is read in place, strided, from the router output.
+        let logit_s = shared.map(|(_, l)| l.storage_and_layout());
+        let (logit_ptr, logit_stride) = match (&logit_s, shared) {
+            (Some((s, l)), Some(_)) => (
+                ptr(s, l.start_offset() * 4, "logit")?.cast::<f32>(),
+                l.stride()[0],
+            ),
+            _ => (std::ptr::null(), 0),
+        };
         let n = tokens * hidden;
         let out = dev.alloc_bytes(n * out_dtype.size_in_bytes())?;
         let status = unsafe {
@@ -133,9 +197,12 @@ mod sycl_impl {
                 int(tokens)?,
                 int(top_k)?,
                 int(hidden)?,
+                shared_ptr,
+                logit_ptr,
+                int(logit_stride)?,
             )
         };
-        drop((y_s, w_s, rows_s));
+        drop((y_s, w_s, rows_s, shared_s, logit_s));
         if status != 0 {
             candle_core::bail!("crane_moe_combine_sycl failed (status {status})");
         }
@@ -200,6 +267,55 @@ mod tests {
                     diff / scale
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// The shared-expert variant against the chain it replaces, with the
+    /// logit read as a strided column of a router output, as the model does.
+    #[cfg(feature = "sycl")]
+    #[test]
+    fn sycl_shared_matches_portable() -> Result<()> {
+        if !candle_core::utils::sycl_is_available() {
+            return Ok(());
+        }
+        let sycl = Device::new_sycl(0)?;
+        let cpu = Device::Cpu;
+        let (tokens, top_k, hidden, experts) = (5usize, 8usize, 96usize, 16usize);
+        let weights = Tensor::rand(0f32, 1.0, (tokens, top_k), &cpu)?;
+        let router = Tensor::randn(0f32, 2.0, (tokens, experts + 1), &cpu)?;
+        for out_dtype in [DType::F16, DType::F32] {
+            let y =
+                Tensor::randn(0f32, 1.0, (tokens * top_k, hidden), &cpu)?.to_dtype(out_dtype)?;
+            let shared = Tensor::randn(0f32, 1.0, (tokens, hidden), &cpu)?.to_dtype(out_dtype)?;
+            let want = moe_combine_shared(
+                &y,
+                None,
+                &weights,
+                out_dtype,
+                &shared,
+                &router.narrow(1, experts, 1)?,
+            )?
+            .to_dtype(DType::F32)?;
+            let router_dev = router.to_device(&sycl)?;
+            let got = moe_combine_shared(
+                &y.to_device(&sycl)?,
+                None,
+                &weights.to_device(&sycl)?,
+                out_dtype,
+                &shared.to_device(&sycl)?,
+                &router_dev.narrow(1, experts, 1)?,
+            )?;
+            assert_eq!(got.dtype(), out_dtype);
+            let got = got.to_device(&cpu)?.to_dtype(DType::F32)?;
+            let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+            let diff = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            let tol = if out_dtype == DType::F16 { 2e-3 } else { 1e-5 };
+            assert!(
+                diff / scale < tol,
+                "{out_dtype:?}: rel diff {}",
+                diff / scale
+            );
         }
         Ok(())
     }

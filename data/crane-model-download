@@ -148,6 +148,23 @@ MODELS = {
         "usage_hint": "crane-serve --model-path {target}/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
         "description": "Qwen3.8-Flash-Next (qwen4_exp) GSQ-RCO Coder, 256/512 experts, 58 GB in 2 shards; fits a 32 GB GPU + RAM (Apache-2.0)",
     },
+    "qwen4-35b-a3b-gguf": {
+        "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+        "dirname": "Qwen4-35B-A3B-GGUF",
+        "kind": "llm",
+        # Same qwen4exp architecture as Flash-Next. Two shards, both required:
+        # transformer weights (~24 GB, on the GPU) and the PLE n-gram table
+        # (11.5 GB IQ4_NL, kept on the host). Pass the first; crane finds the
+        # second next to it.
+        "files": {
+            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf":
+                "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf":
+                "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+        },
+        "usage_hint": "crane-serve --model-path {target}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "description": "Qwen4 35B-A3B (qwen4exp: GDN + sparse attention MoE, n-gram PLE), 35 GB in 2 shards; fits a 32 GB GPU + RAM (Apache-2.0)",
+    },
     "gemma-4-e2b-it-gguf": {
         "repo_id": "unsloth/gemma-4-E2B-it-GGUF",
         "dirname": "gemma-4-E2B-it-GGUF",

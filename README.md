@@ -32,6 +32,7 @@ A high-performance inference framework leveraging Rust's Candle for maximum spee
 - [x] PaddleOCR-v6;
 - [x] **[Bonsai 2 Ternary 27B](https://modelscope.cn/models/prism-ml/Ternary-Bonsai-2-27B-gguf)** (native Prism PTQ1_0 + PQ2_0 GGUF, automatic detection, CPU/CUDA, `chat_cli` + `crane-serve`)
 - [x] **Qwen3.8-Flash-Next** (`qwen4_exp`: 177B MoE with hyper-connections, n-gram PLE and QSA sparse attention; [GSQ-RCO Coder GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) on a single 32 GB Intel Arc Pro B70 via SYCL)
+- [x] **Qwen4-35B-A3B** (`qwen4_moe`, same architecture as Flash-Next; [unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), ~21 tok/s decode on an Arc Pro B70 via SYCL)
 - [x] Qwen 3.6 / Qwen 3.8 (27B dense, text + vision, thinking control) — same architecture as Qwen 3.5, scaled up
 - [x] Qwen 3.5 (0.8B; hybrid Gated Delta Net + softmax attention, CPU/CUDA/Metal) + Ornith-1.0-9B (agentic, tool calling)
 - [x] Hunyuan Dense
@@ -683,6 +684,12 @@ peak VRAM and prefill throughput:
   all CPU/GPU overlap, so read it as a breakdown of where the GPU time goes, not
   as throughput. Without it a stage that happens to block (a host round-trip, a
   kernel that waits) charges the whole drained queue to itself.
+- `CRANE_PROF_DEVICE=1` (SYCL; also set `CANDLE_SYCL_PROFILE=1`) — with
+  `CRANE_PROF`, per-stage *GPU* time from device timestamps, with no syncs:
+  the pass runs as it normally would, so this is the accurate breakdown.
+- `CRANE_QWEN4_SYCL_GRAPH=1` — replay Qwen4's single-token runs of GDN layers
+  as recorded SYCL graphs (as `CRANE_QWEN4_CUDA_GRAPH=1` does on CUDA). Cuts
+  host submission time, but costs a little throughput while decode is GPU-bound.
 - `CRANE_TOPK_HOST=1` — force the host sort for top-k sampling on ROCm
   instead of the GPU kernel (A/B the kernel against the path it replaces).
 - `cargo run -p crane-core --release --features cuda --bin gdn_bench`
@@ -740,6 +747,33 @@ experts cost mostly per chunk, but a chunk's temporaries must fit in the
 in RAM: ~15 tok/s decode on short prompts, ~10 tok/s at 4k context and ~4 tok/s
 at 20k; prefill ~120–130 tok/s (a 20k-token prompt in under 3 minutes). Text only for now; the vision tower (`mmproj`) and the MTP
 head are not loaded.
+
+### Qwen4-35B-A3B (`qwen4_moe`)
+
+The released Qwen4 is the same architecture as Flash-Next above
+(transformers' `qwen4_moe` is an unchanged subclass of `qwen4_exp`, and its
+GGUFs declare `general.architecture = "qwen4exp"`), scaled to 40 layers,
+hidden 2048, 256 experts with 8 active and a ~160M-row n-gram table, so it
+runs through the same code on every backend. Crane runs the
+[unsloth GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the first
+shard holds the transformer weights, the second only the n-gram table
+(IQ4_NL for the UD-Q4 quants, 11.5 GB, kept on the host).
+
+```bash
+# fetch both shards of UD-Q4_K_M (35 GB)
+./data/crane-model-download --model qwen4-35b-a3b-gguf --path ~/models
+
+# pass the first shard; the second is found next to it
+./target/release/crane-serve -m /path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+cargo run --release --features sycl -p crane-examples \
+  --bin qwen4_exp_simple -- /path/to/...-00001-of-00002.gguf "Reverse a string in Rust."
+```
+
+Thinking is on by default; `reasoning_effort` takes the template's own values
+(`xhigh`, `high`, `low`, `off`) and `chat_template_kwargs: {"enable_thinking":
+false}` turns it off. On an Arc Pro B70 (UD-Q4_K_M, table in RAM): load
+~45–75 s, ~21 tok/s decode and ~24 tok/s prefill on short prompts. Text only;
+the vision tower (`mmproj`) and the MTP layer are not loaded.
 
 ### MiniCPM-V 4.6 / 4.7 (vision-language)
 
@@ -824,6 +858,11 @@ opt-in, continues directly from the shared FLA prefill states, and preserves
 current single-token rounding. Multi-token FLA arithmetic is unchanged.
 F32 activations, as in GGUF models on CUDA, use F32 builds of the same three
 kernels instead of the op-by-op path.
+
+GPUs without BF16 kernels (pre-sm_80, e.g. V100) compute these models in F16.
+The fused kernels have F16 builds and gate with either silu (Qwen 3.5) or
+sigmoid (Qwen4-Exp); for F16 the fused single-token decode is on by default
+(`CRANE_GDN_FUSED=0` turns it off) and matches the op-by-op path bit for bit.
 
 Tests: `cargo test -p crane-core --features cuda --test gdn_fused --test topk_rows -- --ignored`
 (legacy fused vs op chain, plus default FLA state/rollback/decode; use
@@ -1182,6 +1221,10 @@ above for context):
 | `CRANE_PROF` | unset | Profile the forward pass: submission time vs. wall time after a device sync, with a per-stage breakdown. Separates dispatch-bound from GPU-bound. Prints to stderr |
 | `CRANE_PROF_EVERY` | `64` | Passes per `CRANE_PROF` summary line |
 | `CRANE_PROF_SYNC` | unset | With `CRANE_PROF`, sync around every stage so stage times are GPU time, not submission time (kills overlap — use to attribute, not to measure) |
+| `CRANE_PROF_DEVICE` | unset | SYCL, with `CRANE_PROF` and `CANDLE_SYCL_PROFILE=1`: stage times from device timestamps, without syncs (accurate GPU-time breakdown) |
+| `CRANE_QWEN4_SYCL_GRAPH` | unset | `1` replays Qwen4's single-token GDN layer runs as SYCL graphs |
+| `CRANE_MOE_DECODE_FUSED` | enabled | SYCL: one decode token's `MoE` layer (router + routing, routed and shared experts, combine) in three kernels; `0` restores the op chain |
+| `CRANE_GDN_DECODE_ROWS` | unset | SYCL: `1` runs one decode token's GDN step (K = V = 128) on the older row-major kernel instead of the column-major one, for A/B |
 
 ## ⚡️ Speed
 

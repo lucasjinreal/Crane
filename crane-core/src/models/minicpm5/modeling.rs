@@ -22,7 +22,7 @@ use crate::quantized::gguf_file::Gguf;
 use crate::quantized::gguf_metadata::GgufMetadata;
 use candle_core::quantized::gguf_file;
 use candle_core::{D, DType, Device, Module, Result, Tensor};
-use candle_nn::rotary_emb::rope;
+use candle_nn::rotary_emb::{rope, rope_i};
 use candle_nn::{Linear, RmsNorm, VarBuilder, linear_no_bias};
 use serde::Deserialize;
 use std::io::{Read, Seek};
@@ -107,6 +107,11 @@ struct Attention {
     kv_cache: Option<(Tensor, Tensor)>,
     /// Number of valid (filled) positions in the KV cache buffer.
     cache_seq_len: usize,
+    /// Q/K use the interleaved (GPT-J) RoPE layout. True for GGUF: llama.cpp's
+    /// converter permutes `attn_q`/`attn_k` rows for the `llama` architecture
+    /// MiniCPM5 GGUFs are exported as, so the HF half-split `rope` is wrong for
+    /// them — barely visible on short prompts, garbage after a few hundred tokens.
+    interleaved_rope: bool,
 }
 
 impl Attention {
@@ -201,6 +206,7 @@ impl Attention {
             kv_dim,
             kv_cache: None,
             cache_seq_len: 0,
+            interleaved_rope: false,
         })
     }
 
@@ -233,6 +239,7 @@ impl Attention {
             kv_dim: num_kv_heads * head_dim,
             kv_cache: None,
             cache_seq_len: 0,
+            interleaved_rope: true,
         })
     }
 
@@ -334,8 +341,9 @@ impl Attention {
             .transpose(1, 2)?;
 
         // Apply rotary embeddings via fused kernel.
-        let q = rope(&q.contiguous()?, cos, sin)?;
-        let k = rope(&k.contiguous()?, cos, sin)?;
+        let apply_rope = if self.interleaved_rope { rope_i } else { rope };
+        let q = apply_rope(&q.contiguous()?, cos, sin)?;
+        let k = apply_rope(&k.contiguous()?, cos, sin)?;
 
         let (k, v) = self.update_kv_cache(&k, &v)?;
 

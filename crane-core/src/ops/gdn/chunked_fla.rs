@@ -22,6 +22,14 @@ macro_rules! view {
     };
 }
 
+/// Whether `device` can run these kernels: a CUDA device with BF16 Tensor
+/// Cores (compute capability >= 8.0). On older GPUs (e.g. V100) the embedded
+/// module is compiled empty.
+#[must_use]
+pub fn supported(device: &candle_core::Device) -> bool {
+    crate::utils::cuda_has_bf16(device)
+}
+
 /// Q/K: BF16 `[B,T,H,K]`, V: BF16 `[B,T,HV,V]`, scalar gates `[B,T,HV]`.
 /// G is F32, beta BF16, initial/final recurrent state F32 `[B,HV,K,V]`.
 /// Q/K enter unnormalized. Returns BF16 output and a fresh F32 final state.
@@ -90,14 +98,7 @@ pub fn forward(
     let beta = beta.contiguous()?;
     let initial = initial.contiguous()?;
     let dev = q.device().as_cuda_device()?.clone();
-    use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute_enum as Attr;
-    if dev
-        .cuda_stream()
-        .context()
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-        .w()?
-        < 8
-    {
+    if !supported(q.device()) {
         candle_core::bail!("FLA BF16 Tensor Cores require CUDA compute capability >= 8.0");
     }
     view!(qv, qg, q, bf16);

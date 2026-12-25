@@ -214,6 +214,8 @@ mod tests {
             checkpoint: None,
             prefer_serial: false,
             fla_numerics: false,
+            record_history: false,
+            history: None,
         }
     }
 

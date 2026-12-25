@@ -1,5 +1,6 @@
-//! Launchers for the fused GDN stages in `kernels/cuda/gdn_fused.cu` (bf16
-//! activations, or f32 for single-token decode; head dim 128, batch 1).
+//! Launchers for the fused GDN stages in `kernels/cuda/gdn_fused.cu` (bf16 or
+//! f16 activations, or f32 for single-token decode; head dim 128, batch 1).
+//! F16 is the activation dtype on GPUs without bf16 kernels (pre-sm_80).
 //!
 //! Short passes through a GDN layer -- speculative-decoding verification
 //! blocks, prefill chunks -- are dispatch-bound: the op-by-op conv / split /
@@ -12,9 +13,10 @@ use candle_core::cuda_backend::WrapErr;
 use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
 use candle_core::op::BackpropOp;
 use candle_core::{CudaStorage, DType, Result, Storage, Tensor};
-use half::bf16;
+use half::{bf16, f16};
 
 use super::config::{GdnDims, VHeadOrder};
+use super::norm::GateActivation;
 
 mod ptx {
     include!(concat!(env!("OUT_DIR"), "/crane_kernels_ptx.rs"));
@@ -27,14 +29,17 @@ const CONV_K: usize = 4;
 const WARPS: usize = 4;
 
 /// Whether the fused path can run for this layer and input: CUDA, batch 1,
-/// 128-wide heads and a 4-tap conv; bf16 for any length, f32 (GGUF decode)
-/// for single tokens only. Single-token decode remains opt-in.
+/// 128-wide heads and a 4-tap conv; bf16/f16 for any length, f32 (GGUF
+/// decode) for single tokens only. Single-token decode is opt-in
+/// (`CRANE_GDN_FUSED=1`) for bf16 and f32, and the default for f16, where it
+/// matches the op chain bit for bit (`tests/gdn_fused.rs`).
 pub fn supported(x: &Tensor, dims: &GdnDims) -> bool {
     x.device().is_cuda()
         && x.dim(0).is_ok_and(|b| b == 1)
         && x.dim(1).is_ok_and(|s| {
             let decode = s == 1 && std::env::var("CRANE_GDN_FUSED").is_ok_and(|v| v == "1");
             match x.dtype() {
+                DType::F16 => true,
                 DType::BF16 => s > 1 || decode,
                 DType::F32 => decode,
                 _ => false,
@@ -91,9 +96,9 @@ pub struct ConvOut {
     pub ckpt: Option<Tensor>,
 }
 
-/// Causal conv1d + silu over `x: [S, C]` (contiguous bf16) continuing from
-/// `state: [1, C, 4]` (contiguous bf16). `weight: [C, 4]` is f32, already
-/// rounded through bf16 as the op-by-op path does.
+/// Causal conv1d + silu over `x: [S, C]` (contiguous bf16 or f16) continuing
+/// from `state: [1, C, 4]` (contiguous, same dtype). `weight: [C, 4]` is f32,
+/// already rounded through the activation dtype as the op-by-op path does.
 ///
 /// # Errors
 ///
@@ -116,20 +121,46 @@ pub fn conv_silu_with_numerics(
     ckpt_at: Option<usize>,
     fla_numerics: bool,
 ) -> Result<ConvOut> {
+    match x.dtype() {
+        DType::BF16 => conv_launch::<bf16>(
+            x,
+            state,
+            weight,
+            ckpt_at,
+            fla_numerics,
+            "gdn_conv_silu_bf16",
+        ),
+        DType::F16 => {
+            conv_launch::<f16>(x, state, weight, ckpt_at, fla_numerics, "gdn_conv_silu_f16")
+        },
+        d => candle_core::bail!("gdn fused conv: unsupported dtype {d:?}"),
+    }
+}
+
+fn conv_launch<
+    T: candle_core::cuda_backend::CudaDType + candle_core::cuda_backend::cudarc::driver::DeviceRepr,
+>(
+    x: &Tensor,
+    state: &Tensor,
+    weight: &Tensor,
+    ckpt_at: Option<usize>,
+    fla_numerics: bool,
+    kernel: &str,
+) -> Result<ConvOut> {
     let (s, c) = x.dims2()?;
     let dev = x.device().as_cuda_device()?.clone();
-    cuda_view!(x_v, x_g, x, bf16);
-    cuda_view!(state_v, state_g, state, bf16);
+    cuda_view!(x_v, x_g, x, T);
+    cuda_view!(state_v, state_g, state, T);
     cuda_view!(w_v, w_g, weight, f32);
-    let y = unsafe { dev.alloc::<bf16>(s * c) }?;
-    let new_state = unsafe { dev.alloc::<bf16>(c * CONV_K) }?;
+    let y = unsafe { dev.alloc::<T>(s * c) }?;
+    let new_state = unsafe { dev.alloc::<T>(c * CONV_K) }?;
     let want_ckpt = ckpt_at.filter(|&p| p > 0 && p < s);
     let ckpt_buf = match want_ckpt {
-        Some(_) => Some(unsafe { dev.alloc::<bf16>(c * CONV_K) }?),
+        Some(_) => Some(unsafe { dev.alloc::<T>(c * CONV_K) }?),
         None => None,
     };
 
-    let func = dev.get_or_load_custom_func("gdn_conv_silu_bf16", MODULE, ptx::GDN_FUSED)?;
+    let func = dev.get_or_load_custom_func(kernel, MODULE, ptx::GDN_FUSED)?;
     let (s_i, c_i, xs_i, p_i) = (s as i32, c as i32, c as i32, want_ckpt.unwrap_or(0) as i32);
     let null_ckpt;
     let mut b = func.builder();
@@ -171,8 +202,9 @@ pub fn conv_silu_with_numerics(
     })
 }
 
-/// Single-token convolution + SiLU. `x` and `state` are both BF16 (rounded
-/// through BF16 before the FP32 SiLU) or both F32 (GGUF decode); `weight` is
+/// Single-token convolution + SiLU. `x` and `state` are both BF16 or both F16
+/// (rounded through that dtype before the FP32 SiLU), or both F32 (GGUF
+/// decode); `weight` is
 /// F32 and `y`/`state` come back in the input dtype.
 ///
 /// # Errors
@@ -197,6 +229,7 @@ pub(super) fn decode_conv_silu(x: &Tensor, state: &Tensor, weight: &Tensor) -> R
     }
     match x.dtype() {
         DType::BF16 => decode_conv_launch::<bf16>(x, state, weight, "gdn_decode_conv_silu_bf16"),
+        DType::F16 => decode_conv_launch::<f16>(x, state, weight, "gdn_decode_conv_silu_f16"),
         DType::F32 => decode_conv_launch::<f32>(x, state, weight, "gdn_decode_conv_silu_f32"),
         d => candle_core::bail!("gdn decode conv: unsupported dtype {d:?}"),
     }
@@ -317,6 +350,19 @@ pub fn prep_with_numerics(
             fla_numerics,
             "gdn_prep_bf16",
         ),
+        DType::F16 => prep_launch::<f16>(
+            conv,
+            a,
+            b,
+            nea,
+            dt,
+            dims,
+            t0,
+            len,
+            scale,
+            fla_numerics,
+            "gdn_prep_f16",
+        ),
         DType::F32 => prep_launch::<f32>(
             conv,
             a,
@@ -417,10 +463,11 @@ fn prep_launch<T: candle_core::cuda_backend::CudaDType>(
 /// The `[S, H*128]` output of [`post_norm`], in the activation dtype.
 pub enum PostBuf {
     Bf16(candle_core::cuda_backend::cudarc::driver::CudaSlice<bf16>),
+    F16(candle_core::cuda_backend::cudarc::driver::CudaSlice<f16>),
     F32(candle_core::cuda_backend::cudarc::driver::CudaSlice<f32>),
 }
 
-/// Allocate the output of [`post_norm`] in `like`'s dtype (bf16 or f32).
+/// Allocate the output of [`post_norm`] in `like`'s dtype (bf16, f16 or f32).
 ///
 /// # Errors
 ///
@@ -430,13 +477,15 @@ pub fn alloc_post_out(like: &Tensor, seq_len: usize, h: usize) -> Result<PostBuf
     let n = seq_len * h * HEAD_DIM;
     match like.dtype() {
         DType::BF16 => Ok(PostBuf::Bf16(unsafe { dev.alloc::<bf16>(n) }?)),
+        DType::F16 => Ok(PostBuf::F16(unsafe { dev.alloc::<f16>(n) }?)),
         DType::F32 => Ok(PostBuf::F32(unsafe { dev.alloc::<f32>(n) }?)),
         d => candle_core::bail!("gdn fused post: unsupported dtype {d:?}"),
     }
 }
 
 /// Recurrence output `y: [H, len, 128]` f32 for tokens `t0 .. t0 + len` ->
-/// activation dtype -> gated RMSNorm with `z: [1, S, H, 128]` -> rows of `out`.
+/// activation dtype -> gated RMSNorm with `z: [1, S, H, 128]`, gated by
+/// `gate(z)` -> rows of `out`.
 ///
 /// # Errors
 ///
@@ -451,30 +500,52 @@ pub fn post_norm(
     t0: usize,
     len: usize,
     h: usize,
+    gate: GateActivation,
 ) -> Result<()> {
+    let args = PostArgs {
+        y,
+        z,
+        weight,
+        eps,
+        t0,
+        len,
+        h,
+        sigmoid_gate: i32::from(gate == GateActivation::Sigmoid),
+    };
     match (out, z.dtype()) {
-        (PostBuf::Bf16(o), DType::BF16) => {
-            post_norm_launch::<bf16>(o, y, z, weight, eps, t0, len, h, "gdn_post_norm_bf16")
-        },
-        (PostBuf::F32(o), DType::F32) => {
-            post_norm_launch::<f32>(o, y, z, weight, eps, t0, len, h, "gdn_post_norm_f32")
-        },
+        (PostBuf::Bf16(o), DType::BF16) => post_norm_launch::<bf16>(o, &args, "gdn_post_norm_bf16"),
+        (PostBuf::F16(o), DType::F16) => post_norm_launch::<f16>(o, &args, "gdn_post_norm_f16"),
+        (PostBuf::F32(o), DType::F32) => post_norm_launch::<f32>(o, &args, "gdn_post_norm_f32"),
         (_, d) => candle_core::bail!("gdn fused post: z is {d:?}, which doesn't match the output"),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn post_norm_launch<T: candle_core::cuda_backend::CudaDType>(
-    out: &candle_core::cuda_backend::cudarc::driver::CudaSlice<T>,
-    y: &Tensor,
-    z: &Tensor,
-    weight: &Tensor,
+struct PostArgs<'a> {
+    y: &'a Tensor,
+    z: &'a Tensor,
+    weight: &'a Tensor,
     eps: f32,
     t0: usize,
     len: usize,
     h: usize,
+    sigmoid_gate: i32,
+}
+
+fn post_norm_launch<T: candle_core::cuda_backend::CudaDType>(
+    out: &candle_core::cuda_backend::cudarc::driver::CudaSlice<T>,
+    args: &PostArgs<'_>,
     kernel: &str,
 ) -> Result<()> {
+    let PostArgs {
+        y,
+        z,
+        weight,
+        eps,
+        t0,
+        len,
+        h,
+        sigmoid_gate,
+    } = *args;
     let dev = y.device().as_cuda_device()?.clone();
     let zs = z.layout().stride()[1];
     if z.layout().stride()[2] != HEAD_DIM || z.layout().stride()[3] != 1 {
@@ -495,6 +566,7 @@ fn post_norm_launch<T: candle_core::cuda_backend::CudaDType>(
     b.arg(&h_i);
     b.arg(&zs_i);
     b.arg(&eps);
+    b.arg(&sigmoid_gate);
     let cfg = LaunchConfig {
         grid_dim: (len as u32, h.div_ceil(WARPS) as u32, 1),
         block_dim: (32 * WARPS as u32, 1, 1),
@@ -510,6 +582,7 @@ pub fn post_out_tensor(buf: PostBuf, like: &Tensor, seq_len: usize, h: usize) ->
     let shape = (seq_len, h * HEAD_DIM);
     Ok(match buf {
         PostBuf::Bf16(b) => wrap(b, &dev, shape),
+        PostBuf::F16(b) => wrap(b, &dev, shape),
         PostBuf::F32(b) => wrap(b, &dev, shape),
     })
 }
@@ -527,10 +600,16 @@ mod decode_conv_tests {
     #[ignore = "needs a CUDA GPU"]
     fn decode_conv_matches_reference_and_preserves_history() -> Result<()> {
         let dev = Device::new_cuda(0)?;
-        // Pin both the BF16 halfway tie and the cancellation-sensitive sum tree.
+        if !crate::utils::cuda_has_bf16(&dev) {
+            println!("skipped: this GPU has no bf16 kernels (pre-sm_80)");
+            return Ok(());
+        }
+        // Pin both the BF16 halfway tie and the cancellation-sensitive sum
+        // order: taps add left to right like Candle's `sum_keepdim` in the op
+        // chain, so `((2^24 + 1) - 2^24) + 1` is 1 (pairwise would give 2).
         for (history, input, expected) in [
             ([0f32, 1., 1. / 256., 0.], 0f32, 0.73046875),
-            ([0f32, 16777216., 1., -16777216.], 1f32, 1.7578125),
+            ([0f32, 16777216., 1., -16777216.], 1f32, 0.73046875),
         ] {
             let x = Tensor::new(&[[input]], &dev)?.to_dtype(DType::BF16)?;
             let state = Tensor::new(&[[history]], &dev)?.to_dtype(DType::BF16)?;
@@ -646,14 +725,14 @@ mod decode_conv_tests {
         let weight = Tensor::ones((7, 4), DType::F32, &dev)?;
         assert!(decode_conv_silu(&x, &state.to_dtype(DType::BF16)?, &weight).is_err());
         assert!(decode_conv_silu(&x.to_dtype(DType::BF16)?, &state, &weight).is_err());
-        assert!(
-            decode_conv_silu(
-                &x.to_dtype(DType::F16)?,
-                &state.to_dtype(DType::F16)?,
-                &weight
-            )
-            .is_err()
-        );
+        assert!(decode_conv_silu(&x.to_dtype(DType::F16)?, &state, &weight).is_err());
+        // Matching F16 inputs are a supported pair (pre-sm_80 GPUs).
+        let out = decode_conv_silu(
+            &x.to_dtype(DType::F16)?,
+            &state.to_dtype(DType::F16)?,
+            &weight,
+        )?;
+        assert_eq!(out.y.dtype(), DType::F16);
         Ok(())
     }
 
@@ -689,9 +768,22 @@ mod decode_conv_tests {
         let z = Tensor::zeros((1, 1, h, HEAD_DIM), DType::F32, &dev)?;
         let w = Tensor::ones(HEAD_DIM, DType::F32, &dev)?;
         let f32_out = alloc_post_out(&y, 1, h)?;
-        assert!(post_norm(&f32_out, &y, &bf(&z)?, &w, 1e-6, 0, 1, h).is_err());
+        assert!(
+            post_norm(
+                &f32_out,
+                &y,
+                &bf(&z)?,
+                &w,
+                1e-6,
+                0,
+                1,
+                h,
+                GateActivation::Silu
+            )
+            .is_err()
+        );
         let bf16_out = alloc_post_out(&bf(&y)?, 1, h)?;
-        assert!(post_norm(&bf16_out, &y, &z, &w, 1e-6, 0, 1, h).is_err());
+        assert!(post_norm(&bf16_out, &y, &z, &w, 1e-6, 0, 1, h, GateActivation::Silu).is_err());
         Ok(())
     }
 }

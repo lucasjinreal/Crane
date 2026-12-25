@@ -402,7 +402,13 @@ pub fn post_norm(
     t0: usize,
     len: usize,
     h: usize,
+    gate: super::norm::GateActivation,
 ) -> Result<()> {
+    // The Metal kernel gates with silu; `GatedDeltaNet` fuses other gates on
+    // CUDA only.
+    if gate != super::norm::GateActivation::Silu {
+        candle_core::bail!("gdn fused post (metal): only the silu gate is implemented");
+    }
     let dev = y.device().as_metal_device()?.clone();
     let zs = z.layout().stride()[1];
     if z.layout().stride()[2] != HEAD_DIM || z.layout().stride()[3] != 1 {

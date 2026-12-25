@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Launchers for `kernels/cuda/moe_grouped.cu`: the grouped-by-expert `MoE`
-//! matvec for small token batches over packed k-quant experts.
+//! matvec for small token batches over packed k-quant and `IQ4_XS` experts.
 //!
 //! [`group_pairs`] buckets a batch's (token, expert) pairs by expert on the
 //! device; [`grouped_matvec`] then reads each used expert's weights once and
@@ -12,10 +12,15 @@
 //! as much as the matvec at decode, where the block is launch-bound.
 
 use candle_core::cuda_backend::WrapErr;
-use candle_core::cuda_backend::cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use candle_core::cuda_backend::cudarc::driver::{
+    CudaSlice, DevicePtr, LaunchConfig, PushKernelArg,
+};
 use candle_core::op::BackpropOp;
 use candle_core::quantized::{GgmlDType, QTensor};
 use candle_core::{CudaDevice, CudaStorage, DType, Result, Storage, Tensor, bail};
+use std::marker::PhantomData;
+
+use crate::quantized::iquant::{IQuantExperts, IQuantType};
 
 mod ptx {
     include!(concat!(env!("OUT_DIR"), "/crane_kernels_ptx.rs"));
@@ -28,10 +33,140 @@ const QUANTIZE_MODULE: &str = "crane_quant_iq4";
 const WARPS: usize = 4;
 const GROUP_THREADS: u32 = 256;
 
-/// Whether [`grouped_matvec`] has a kernel for this weight type.
+/// Whether the grouped path is on: the default, unless `CRANE_MOE_GROUPED=0`.
+#[must_use]
+pub fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("CRANE_MOE_GROUPED").map_or(true, |v| v != "0"))
+}
+
+/// The `_i{ITERS}_w{WPR}` kernel variant for rows of `cols` values, `None`
+/// past the widest one. One warp per row reads the whole row and reduces it
+/// with shuffles only (1.25-1.7x `indexed_moe_forward` from 1 to 32 tokens at
+/// 35B-A3B shapes; splitting a row over 2 or 4 warps was slower everywhere).
+/// Rows wider than the 8 blocks one thread can take are split over 2 warps.
+fn variant(cols: usize) -> Option<(usize, usize)> {
+    if cols == 0 || cols % 256 != 0 {
+        return None;
+    }
+    match cols / 256 {
+        1 => Some((1, 1)),
+        2 => Some((2, 1)),
+        3 | 4 => Some((4, 1)),
+        5..=8 => Some((8, 1)),
+        9..=16 => Some((8, 2)),
+        _ => None,
+    }
+}
+
+/// Whether the grouped kernels take rows of `cols` values.
+#[must_use]
+pub fn supports_width(cols: usize) -> bool {
+    variant(cols).is_some()
+}
+
+/// Whether [`grouped_matvec`] has a kernel for this `QTensor` weight type.
 #[must_use]
 pub fn supported(dtype: GgmlDType) -> bool {
     matches!(dtype, GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K)
+}
+
+/// Whether [`grouped_matvec`] has a kernel for this packed expert type.
+#[must_use]
+pub fn supported_iquant(ty: IQuantType) -> bool {
+    matches!(
+        ty,
+        IQuantType::Q4K | IQuantType::Q5K | IQuantType::Q6K | IQuantType::Iq4Xs
+    )
+}
+
+/// Packed `[experts, rows, cols]` expert weights on the CUDA device, in a
+/// format the grouped kernels decode: from a `QTensor` (k-quants) or from
+/// [`IQuantExperts`] (also `IQ4_XS`, which candle has no type for). Borrows
+/// its source, whose device memory the kernels read.
+#[derive(Clone, Copy)]
+pub struct ExpertWeights<'a> {
+    /// The `moe_grouped_matvec_{tag}_*` kernel family.
+    tag: &'static str,
+    ptr: u64,
+    block_bytes: usize,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    _source: PhantomData<&'a ()>,
+}
+
+impl<'a> ExpertWeights<'a> {
+    /// # Errors
+    ///
+    /// Returns an error if the type is not [`supported`], the tensor is not
+    /// 3-D or not on CUDA.
+    pub fn from_qtensor(w: &'a QTensor) -> Result<Self> {
+        let tag = match w.dtype() {
+            GgmlDType::Q4K => "q4_k",
+            GgmlDType::Q5K => "q5_k",
+            GgmlDType::Q6K => "q6_k",
+            other => bail!("grouped MoE matvec: unsupported weight type {other:?}"),
+        };
+        let (experts, rows, cols) = w.shape().dims3()?;
+        Self::new(
+            tag,
+            w.device_ptr()? as u64,
+            w.dtype().type_size(),
+            [experts, rows, cols],
+        )
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the type is not [`supported_iquant`] or the experts
+    /// are not on CUDA.
+    pub fn from_iquant(w: &'a IQuantExperts) -> Result<Self> {
+        let tag = match w.ty() {
+            IQuantType::Q4K => "q4_k",
+            IQuantType::Q5K => "q5_k",
+            IQuantType::Q6K => "q6_k",
+            IQuantType::Iq4Xs => "iq4_xs",
+            other => bail!(
+                "grouped MoE matvec: unsupported weight type {}",
+                other.name()
+            ),
+        };
+        let (storage, layout) = w.packed().storage_and_layout();
+        let Storage::Cuda(cuda) = &*storage else {
+            bail!("grouped MoE matvec: experts must be on CUDA")
+        };
+        let slice = cuda.as_cuda_slice::<u8>()?.slice(layout.start_offset()..);
+        let ptr = slice.device_ptr(&cuda.device.cuda_stream()).0;
+        Self::new(
+            tag,
+            ptr,
+            w.ty().block_bytes(),
+            [w.experts(), w.rows(), w.cols()],
+        )
+    }
+
+    fn new(
+        tag: &'static str,
+        ptr: u64,
+        block_bytes: usize,
+        [experts, rows, cols]: [usize; 3],
+    ) -> Result<Self> {
+        // Block headers are read with 16-byte (k-quants) or 8-byte (IQ4_XS)
+        // loads; every block size keeps the base's alignment of 8 at least.
+        if ptr % 16 != 0 {
+            bail!("grouped MoE matvec: expert weights are not 16-byte aligned")
+        }
+        Ok(Self {
+            tag,
+            ptr,
+            block_bytes,
+            experts,
+            rows,
+            cols,
+            _source: PhantomData,
+        })
+    }
 }
 
 /// A batch's (token, expert) pairs bucketed by expert, on the device.
@@ -87,9 +222,8 @@ pub fn group_pairs(ids: &Tensor, n_experts: usize) -> Result<ExpertGroups> {
 }
 
 /// For every pair `p` of `groups`, expert `ids[p]`'s `[rows, cols]` slice of
-/// the packed `weights` (`[experts, rows, cols]`, Q4_K/Q5_K/Q6_K on the same
-/// device) times activation row `p / x_div` of `xs` (`[_, cols]`, f32/f16/bf16).
-/// Returns `[pairs, rows]` f32.
+/// the packed `weights` (on the same device) times activation row `p / x_div`
+/// of `xs` (`[_, cols]`, f32/f16/bf16). Returns `[pairs, rows]` f32.
 ///
 /// # Errors
 ///
@@ -98,7 +232,7 @@ pub fn group_pairs(ids: &Tensor, n_experts: usize) -> Result<ExpertGroups> {
 pub fn grouped_matvec(
     xs: &Tensor,
     groups: &ExpertGroups,
-    weights: &QTensor,
+    weights: ExpertWeights<'_>,
     x_div: usize,
 ) -> Result<Tensor> {
     grouped_matvec_q8(&quantize(xs)?, groups, weights, x_div)
@@ -122,38 +256,80 @@ pub struct Q8Acts {
 pub fn grouped_matvec_q8(
     acts: &Q8Acts,
     groups: &ExpertGroups,
-    weights: &QTensor,
+    weights: ExpertWeights<'_>,
     x_div: usize,
 ) -> Result<Tensor> {
-    let ty = match weights.dtype() {
-        GgmlDType::Q4K => "q4_k",
-        GgmlDType::Q5K => "q5_k",
-        GgmlDType::Q6K => "q6_k",
-        other => bail!("grouped MoE matvec: unsupported weight type {other:?}"),
-    };
-    let (experts, rows, cols) = weights.shape().dims3()?;
+    let rows = weights.rows;
+    let out = unsafe { groups.dev.alloc::<f32>(groups.n_pairs * rows) }?;
+    launch_matvec(acts, groups, weights, x_div, &out, 0, rows)?;
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, groups.dev.clone())),
+        (groups.n_pairs, rows),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+/// Both halves of a gated FFN's first projection from separate `gate` and
+/// `up` experts (same shape): `[pairs, 2 * rows]` f32 with the gate half
+/// first, as [`swiglu_quantize`] reads it, written in place by two launches.
+///
+/// # Errors
+///
+/// Returns an error if the shapes differ, or as [`grouped_matvec_q8`].
+pub fn grouped_matvec_gate_up_q8(
+    acts: &Q8Acts,
+    groups: &ExpertGroups,
+    gate: ExpertWeights<'_>,
+    up: ExpertWeights<'_>,
+    x_div: usize,
+) -> Result<Tensor> {
+    if (gate.experts, gate.rows, gate.cols) != (up.experts, up.rows, up.cols) {
+        bail!("grouped MoE matvec: gate and up experts differ in shape")
+    }
+    let rows = gate.rows;
+    let out = unsafe { groups.dev.alloc::<f32>(groups.n_pairs * 2 * rows) }?;
+    launch_matvec(acts, groups, gate, x_div, &out, 0, 2 * rows)?;
+    launch_matvec(acts, groups, up, x_div, &out, rows, 2 * rows)?;
+    Ok(Tensor::from_storage(
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, groups.dev.clone())),
+        (groups.n_pairs, 2 * rows),
+        BackpropOp::none(),
+        false,
+    ))
+}
+
+/// One grouped matvec into `out`: pair `p`, row `r` lands at
+/// `out[p * out_stride + col0 + r]`.
+fn launch_matvec(
+    acts: &Q8Acts,
+    groups: &ExpertGroups,
+    weights: ExpertWeights<'_>,
+    x_div: usize,
+    out: &CudaSlice<f32>,
+    col0: usize,
+    out_stride: usize,
+) -> Result<()> {
+    let ExpertWeights {
+        tag: ty,
+        ptr: weights_ptr,
+        block_bytes,
+        experts,
+        rows,
+        cols,
+        ..
+    } = weights;
     if experts != groups.n_experts {
         bail!(
             "grouped MoE matvec: {experts} experts in the weights, {} grouped",
             groups.n_experts
         )
     }
-    if cols == 0 || cols % 256 != 0 || acts.cols != cols {
+    if acts.cols != cols {
         bail!("grouped MoE matvec: activation width does not match {cols} weight columns")
     }
-    // One warp per row reads the whole row and reduces it with shuffles only
-    // (1.25-1.7x `indexed_moe_forward` from 1 to 32 tokens at 35B-A3B shapes;
-    // splitting a row over 2 or 4 warps was slower everywhere). Rows wider
-    // than the 8 blocks one thread can take are split over 2 warps. This picks
-    // the `_i{ITERS}_w{WPR}` variant of `moe_grouped.cu`.
-    let blocks = cols / 256;
-    let (iters, warps_per_row) = match blocks {
-        1 => (1, 1),
-        2 => (2, 1),
-        3 | 4 => (4, 1),
-        5..=8 => (8, 1),
-        9..=16 => (8, 2),
-        _ => bail!("grouped MoE matvec: {cols} columns is wider than supported"),
+    let Some((iters, warps_per_row)) = variant(cols) else {
+        bail!("grouped MoE matvec: no kernel for rows of {cols} values")
     };
     if groups.n_pairs.div_ceil(x_div) != acts.rows {
         bail!(
@@ -162,29 +338,31 @@ pub fn grouped_matvec_q8(
             groups.n_pairs
         )
     }
+    if col0 + rows > out_stride || out.len() < groups.n_pairs * out_stride {
+        bail!("grouped MoE matvec: output too small for {rows} rows at column {col0}")
+    }
     let dev = &groups.dev;
-
-    let block_bytes = weights.dtype().type_size();
     let expert_stride = (rows * (cols / 256) * block_bytes) as u64;
-    let weights_ptr = weights.device_ptr()? as u64;
-    let out = unsafe { dev.alloc::<f32>(groups.n_pairs * rows) }?;
+    let out_view = out.slice(col0..);
     let kernel = format!("moe_grouped_matvec_{ty}_i{iters}_w{warps_per_row}");
     let func = dev.get_or_load_custom_func(&kernel, MODULE_NAME, ptx::MOE_GROUPED)?;
     let rows_i = int::<i32>(rows)?;
     let cols_i = int::<i32>(cols)?;
     let x_div_i = int::<i32>(x_div)?;
     let n_pairs_i = int::<i32>(groups.n_pairs)?;
+    let out_stride_i = int::<i32>(out_stride)?;
     let mut builder = func.builder();
     builder.arg(&weights_ptr);
     builder.arg(&expert_stride);
     builder.arg(&acts.xq);
     builder.arg(&acts.xd);
     builder.arg(&groups.buf);
-    builder.arg(&out);
+    builder.arg(&out_view);
     builder.arg(&rows_i);
     builder.arg(&cols_i);
     builder.arg(&x_div_i);
     builder.arg(&n_pairs_i);
+    builder.arg(&out_stride_i);
     // `rows_per_tb` in the kernel; one grid row per possible used expert, rows
     // past the actual count exit.
     let rows_per_block = WARPS / warps_per_row;
@@ -197,12 +375,7 @@ pub fn grouped_matvec_q8(
         })
     }
     .w()?;
-    Ok(Tensor::from_storage(
-        Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
-        (groups.n_pairs, rows),
-        BackpropOp::none(),
-        false,
-    ))
+    Ok(())
 }
 
 /// Quantize `xs` (`[_, cols]`, f32/f16/bf16 on CUDA, `cols` a multiple of 32)
@@ -384,7 +557,6 @@ fn int<T: TryFrom<usize>>(v: usize) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantized::iquant::IQuantType;
     use crate::quantized::test_util::random_blocks;
     use candle_core::Device;
     use candle_core::quantized::QStorage;
@@ -493,7 +665,7 @@ mod tests {
                 // gate_up layout: every routed expert of a token shares its row.
                 let w = packed(&device, ty, dtype, (experts, 96, 512), 3)?;
                 let xs = (Tensor::randn(0f32, 1.0, (tokens, 512), &device)? * 0.1)?;
-                let got = grouped_matvec(&xs, &groups, &w, top_k)?;
+                let got = grouped_matvec(&xs, &groups, ExpertWeights::from_qtensor(&w)?, top_k)?;
                 let want = w
                     .indexed_moe_forward(&xs.unsqueeze(1)?, &ids)?
                     .reshape((tokens * top_k, 96))?;
@@ -508,7 +680,7 @@ mod tests {
                 let w = packed(&device, ty, dtype, (experts, 64, 256), 5)?;
                 let xs = (Tensor::randn(0f32, 1.0, (tokens, top_k, 256), &device)? * 0.1)?;
                 let xs = xs.reshape((tokens * top_k, 256))?;
-                let got = grouped_matvec(&xs, &groups, &w, 1)?;
+                let got = grouped_matvec(&xs, &groups, ExpertWeights::from_qtensor(&w)?, 1)?;
                 let want = w
                     .indexed_moe_forward(&xs.reshape((tokens, top_k, 256))?, &ids)?
                     .reshape((tokens * top_k, 64))?;
@@ -519,10 +691,80 @@ mod tests {
         Ok(())
     }
 
+    /// `IQ4_XS` experts have no `QTensor` type (so no `indexed_moe_forward`
+    /// to compare with): within the int8-activation error of the exact
+    /// product for both projection layouts, and the gate/up pair equal to
+    /// the two projections launched separately.
+    #[test]
+    fn grouped_matvec_iq4_xs_matches_exact_product() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (experts, top_k) = (64usize, 8usize);
+        let make = |shape: [usize; 3], seed| -> Result<(IQuantExperts, Tensor)> {
+            let n: usize = shape.iter().product();
+            let data = random_blocks(IQuantType::Iq4Xs, n / 256, seed);
+            let mut dense = vec![0f32; n];
+            IQuantType::Iq4Xs.dequantize(&data, &mut dense);
+            let dense = Tensor::from_vec(dense, (shape[0], shape[1], shape[2]), &Device::Cpu)?;
+            Ok((
+                IQuantExperts::new(IQuantType::Iq4Xs, data, shape, &device)?,
+                dense,
+            ))
+        };
+        let (gate, gate_dense) = make([experts, 96, 512], 3)?;
+        let (up, _) = make([experts, 96, 512], 4)?;
+        let (down, down_dense) = make([experts, 64, 256], 5)?;
+        for tokens in [1usize, 3, 17] {
+            let ids = Tensor::from_vec(routing(tokens, top_k, experts), (tokens, top_k), &device)?;
+            let groups = group_pairs(&ids, experts)?;
+            let xs = (Tensor::randn(0f32, 1.0, (tokens, 512), &device)? * 0.1)?;
+            let acts = quantize(&xs)?;
+            let g = grouped_matvec_q8(&acts, &groups, ExpertWeights::from_iquant(&gate)?, top_k)?;
+            let u = grouped_matvec_q8(&acts, &groups, ExpertWeights::from_iquant(&up)?, top_k)?;
+            let gu = grouped_matvec_gate_up_q8(
+                &acts,
+                &groups,
+                ExpertWeights::from_iquant(&gate)?,
+                ExpertWeights::from_iquant(&up)?,
+                top_k,
+            )?;
+            let ne = gu
+                .ne(&Tensor::cat(&[&g, &u], 1)?)?
+                .to_dtype(DType::F32)?
+                .sum_all()?
+                .to_scalar::<f32>()?;
+            assert_eq!(ne, 0., "gate/up pair tokens={tokens}");
+            let exact = exact_dense(&gate_dense, &ids, &xs, top_k)?;
+            check_exact(&g, &exact, &format!("IQ4_XS gate_up tokens={tokens}"))?;
+
+            let hs = (Tensor::randn(0f32, 1.0, (tokens * top_k, 256), &device)? * 0.1)?;
+            let got = grouped_matvec(&hs, &groups, ExpertWeights::from_iquant(&down)?, 1)?;
+            let exact = exact_dense(&down_dense, &ids, &hs, 1)?;
+            check_exact(&got, &exact, &format!("IQ4_XS down tokens={tokens}"))?;
+        }
+        Ok(())
+    }
+
+    /// Relative max error against the exact product, bounded by what the int8
+    /// activation quantization costs (the K-quant layouts measure the same).
+    fn check_exact(got: &Tensor, exact: &Tensor, what: &str) -> Result<()> {
+        let scale = exact.abs()?.max_all()?.to_scalar::<f32>()?;
+        let err = (got - exact)?.abs()?.max_all()?.to_scalar::<f32>()? / scale;
+        assert!(scale > 0.0, "{what}: reference is all zero");
+        assert!(err < 1e-2, "{what}: rel err {err:.2e}");
+        Ok(())
+    }
+
     /// Row `p` = dequantized expert `ids[p]` times activation row `p / x_div`.
     fn exact_product(w: &QTensor, ids: &Tensor, xs: &Tensor, x_div: usize) -> Result<Tensor> {
+        exact_dense(&w.dequantize(&Device::Cpu)?, ids, xs, x_div)
+    }
+
+    /// [`exact_product`] for experts already dequantized (`[experts, rows,
+    /// cols]` f32 on the CPU).
+    fn exact_dense(dense: &Tensor, ids: &Tensor, xs: &Tensor, x_div: usize) -> Result<Tensor> {
         let device = xs.device().clone();
-        let dense = w.dequantize(&Device::Cpu)?;
         let xs = xs.to_device(&Device::Cpu)?;
         let ids = ids.flatten_all()?.to_vec1::<u32>()?;
         let rows = ids
@@ -609,8 +851,8 @@ mod tests {
                 })?;
                 let grouped = time(&|| {
                     let groups = group_pairs(&ids, experts)?;
-                    grouped_matvec(&xs, &groups, &gate_up, top_k)?;
-                    grouped_matvec(&hs, &groups, &down, 1)
+                    grouped_matvec(&xs, &groups, ExpertWeights::from_qtensor(&gate_up)?, top_k)?;
+                    grouped_matvec(&hs, &groups, ExpertWeights::from_qtensor(&down)?, 1)
                 })?;
                 let used = ids
                     .flatten_all()?

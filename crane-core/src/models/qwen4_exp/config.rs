@@ -179,7 +179,12 @@ impl TextConfig {
         let key = |k: &str| format!("qwen4exp.{k}");
         let usize_of = |k: &str| md.usize(&key(k));
 
-        let num_hidden_layers = usize_of("block_count")?;
+        // `block_count` includes the MTP (nextn) layers, which come last.
+        let num_hidden_layers = usize_of("block_count")?
+            .checked_sub(md.opt_usize(&key("nextn_predict_layers")).unwrap_or(0))
+            .ok_or_else(|| {
+                candle_core::Error::Msg("qwen4exp.nextn_predict_layers exceeds block_count".into())
+            })?;
         let interval = usize_of("full_attention_interval")?;
         if interval == 0 {
             bail!("qwen4exp.full_attention_interval must be positive")
@@ -206,6 +211,7 @@ impl TextConfig {
 
         // Every indexed layer shares one compress ratio; linear layers list 0.
         let ratios = md.usizes(&key("attention.compress_ratios"))?;
+        let ratios = &ratios[..num_hidden_layers.min(ratios.len())];
         let mut indexed_ratios = ratios.iter().copied().filter(|&r| r > 0);
         let compress_ratio = indexed_ratios.next();
         if indexed_ratios.any(|r| Some(r) != compress_ratio) {
@@ -507,6 +513,60 @@ mod tests {
         );
     }
 
+    /// Text config of `Qwen/Qwen4-35B-A3B` (`model_type: qwen4_moe`, which
+    /// transformers defines as an unchanged subclass of `qwen4_exp`).
+    const QWEN4_CONFIG: &str = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "vocab_size": 248320, "hidden_size": 2048, "num_hidden_layers": 40,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+            "rms_norm_eps": 1e-06, "max_position_embeddings": 1048576,
+            "full_attention_interval": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention", "linear_attention", "linear_attention", "linear_attention",
+                "full_attention"],
+            "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "output_gate_type": "sigmoid", "hidden_act": "silu",
+            "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "hc_count": 4, "hc_lowrank": 256,
+            "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+            "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+            "bos_token_id": 248044, "eos_token_id": 248044,
+            "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_head_dim": 128,
+            "indexer_kv_heads": 1, "indexer_n_heads": 4,
+            "mtp_num_hidden_layers": 1, "tie_word_embeddings": false
+        }
+    }"#;
+
+    #[test]
+    fn parses_qwen4_text_config() {
+        let cfg = TextConfig::from_json(QWEN4_CONFIG).unwrap();
+        assert_eq!(cfg.layer_types.len(), 40);
+        assert_eq!(cfg.layer_types[39], LayerType::IndexedAttention);
+        assert_eq!(cfg.ple_layer(), Some(1));
+        // 16 heads of 128: the row width of the released engram table.
+        assert_eq!(cfg.ple_embed_dim() / cfg.ngram_heads(), 128);
+        assert_eq!(cfg.ngram_vocab_size_base, 10_000_000);
+        assert_eq!(cfg.rot_dim(), 64);
+        assert_eq!((cfg.num_experts, cfg.num_experts_per_tok), (256, 8));
+        assert_eq!(cfg.indexer().unwrap().head_dim, 128);
+    }
+
     #[test]
     fn rejects_ple_on_attention_layer() {
         let bad = FLASH_NEXT_CONFIG.replace("\"ple_layer_ids\": [2]", "\"ple_layer_ids\": [4]");
@@ -570,6 +630,54 @@ mod tests {
             Value::Array(vec![Value::String(String::new()); 248_320]),
         );
         md
+    }
+
+    /// Metadata of `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (unsloth):
+    /// 41 blocks, the last of them the MTP layer.
+    fn qwen4_gguf_metadata() -> HashMap<String, Value> {
+        let mut md = flash_next_gguf_metadata();
+        let mut ratios = vec![0; 41];
+        for r in ratios.iter_mut().skip(3).step_by(4) {
+            *r = 4;
+        }
+        for (k, v) in [
+            ("block_count", 41),
+            ("nextn_predict_layers", 1),
+            ("context_length", 1_048_576),
+            ("embedding_length", 2048),
+            ("attention.head_count", 16),
+            ("expert_count", 256),
+            ("expert_used_count", 8),
+            ("expert_feed_forward_length", 512),
+            ("expert_shared_feed_forward_length", 512),
+            ("ssm.time_step_rank", 32),
+            ("ssm.inner_size", 4096),
+            ("hyper_connection.low_rank", 256),
+            ("embedding_length_per_layer_input", 128),
+        ] {
+            md.insert(format!("qwen4exp.{k}"), Value::U32(v));
+        }
+        md.insert(
+            "qwen4exp.attention.compress_ratios".into(),
+            Value::Array(ratios.into_iter().map(Value::U32).collect()),
+        );
+        md
+    }
+
+    #[test]
+    fn qwen4_gguf_metadata_matches_hf_config() {
+        let gguf = TextConfig::from_gguf(&qwen4_gguf_metadata()).unwrap();
+        let hf = TextConfig::from_json(QWEN4_CONFIG).unwrap();
+        // The MTP block is not a decoder layer.
+        assert_eq!(gguf.num_hidden_layers, 40);
+        assert_eq!(gguf.layer_types, hf.layer_types);
+        assert_eq!(gguf.ple_embed_dim(), hf.ple_embed_dim());
+        assert_eq!(gguf.indexer().unwrap(), hf.indexer().unwrap());
+        assert_eq!(
+            (gguf.num_experts, gguf.num_experts_per_tok, gguf.hc_lowrank),
+            (hf.num_experts, hf.num_experts_per_tok, hf.hc_lowrank)
+        );
+        assert_eq!(gguf.linear_num_value_heads, hf.linear_num_value_heads);
     }
 
     #[test]

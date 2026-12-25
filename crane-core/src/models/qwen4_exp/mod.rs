@@ -11,15 +11,20 @@
 //! - [`indexer`]: the QSA indexer restricting each softmax layer to a budget
 //!   of pooled key blocks.
 //!
+//! [`spec`] runs greedy speculative decoding with the checkpoint's MTP head,
+//! [`dflash`] with a separate DFlash2 block drafter.
+//!
 //! The gated delta net is [`crate::ops::gdn::GatedDeltaNet`] with a sigmoid
 //! output gate, and the `MoE` is [`crate::models::modules::moe::SparseMoeBlock`].
 //! Reference: transformers `models/qwen4_exp`.
 
 pub mod config;
+pub mod dflash;
 pub mod hyper_connection;
 pub mod indexer;
 pub mod model;
 pub mod ple;
+pub mod spec;
 
 pub use config::{IndexerConfig, LayerType, TextConfig};
 pub use model::{Model, Qwen4ExpTextModel};

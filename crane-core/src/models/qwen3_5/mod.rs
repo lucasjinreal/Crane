@@ -27,8 +27,8 @@ pub use model::StateSnapshot;
 pub use model::{Model, ModelFormat, Qwen3_5TextModel};
 pub(crate) use modeling::attn_query_slice;
 pub use modeling::{
-    AttentionDims, DecoderLayer, FullAttention, MRotaryEmbedding, Mlp, Qwen35RmsNorm, RopeSlice,
-    apply_mrope,
+    AttentionDims, DecoderLayer, FullAttention, MAX_DECODE_TOKENS, MRotaryEmbedding, Mlp,
+    Qwen35RmsNorm, RopeSlice, apply_mrope,
 };
 pub use prefill::{
     DEFAULT_CHUNK as DEFAULT_PREFILL_CHUNK, chunk_size as prefill_chunk_size,

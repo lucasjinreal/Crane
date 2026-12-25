@@ -155,6 +155,7 @@ fn main() {
         // All out-of-tree SYCL kernels build into one shared object.
         let sources = [
             "kernels/sycl/gdn.cpp",
+            "kernels/sycl/attention.cpp",
             "kernels/sycl/fused_ops.cpp",
             "kernels/sycl/quant_iq.cpp",
             "kernels/sycl/hyper_connection.cpp",
@@ -183,6 +184,10 @@ fn main() {
                 "-std=c++20",
                 "-fno-fast-math",
                 "-ffp-contract=off",
+                // IEEE-rounded f32 `/` and `sqrt`, as the candle fork's kernels
+                // build with, so fused kernels match its op chain bit for bit.
+                "-foffload-fp32-prec-div",
+                "-foffload-fp32-prec-sqrt",
                 "-Wno-unknown-pragmas",
                 "-shared",
             ])
@@ -205,6 +210,16 @@ fn main() {
         // only covers `cargo test -p crane-core`. Binary crates bake the same
         // directory in themselves via `build_sycl_rpath.rs`.
         println!("cargo::rustc-link-arg=-Wl,-rpath,{}", out_dir.display());
+        // And to dependents' build scripts, so a binary's rpath names this
+        // directory rather than whichever `crane-core-*` build is newest.
+        println!("cargo::metadata=lib_dir={}", out_dir.display());
+        // The same for the candle fork's `libcandle_sycl.so`, from its own
+        // `links` metadata: only direct dependents see that, and the binaries
+        // depend on candle through this crate.
+        println!("cargo::rerun-if-env-changed=DEP_CANDLE_SYCL_LIB_DIR");
+        if let Ok(candle) = std::env::var("DEP_CANDLE_SYCL_LIB_DIR") {
+            println!("cargo::metadata=candle_lib_dir={candle}");
+        }
         // Baked in so `ensure_sycl_runtime_env` re-execs with exactly the
         // directories this build linked against.
         println!(
