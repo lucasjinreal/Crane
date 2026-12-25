@@ -73,11 +73,24 @@ pub fn q8_act_roundtrip(x: &Tensor) -> Result<Tensor> {
     Ok((qs.broadcast_mul(&d16)?).reshape((m, k))?) // ggml dequant: qs * f16_to_f32(d)
 }
 
+/// Panel-packed weights: the ggml `neurun_q8_0_x86` layout — per 32-row
+/// panel per block, 1024 bytes of interleaved 4-byte column words + 64
+/// bytes of f16 scales (byte-flipped for VNNI). Built once at load; the
+/// prefill matmul goes through [`super::q8panel::forward`] at `m >= 5`
+/// instead of candle's per-column `k_quants` (measured ~2-3× faster).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone)]
+struct PanelData {
+    packed: Vec<u8>,
+    rows: usize,
+    blocks: usize,
+}
+
 #[derive(Clone)]
 enum Q8Backend {
     /// CPU: raw ggml q8_0 blocks (`[n][k/32]`, 34 B each) + candle's ggml-port
     /// kernels. Weights stay packed.
-    Packed { blocks: Vec<BlockQ8_0>, n: usize, k: usize },
+    Packed { blocks: Vec<BlockQ8_0>, n: usize, k: usize, panel: Option<super::q8panel::PanelData> },
     /// Dequantized f32 weights `[k, n]` + activation round trip.
     Dense { w: Tensor },
 }
@@ -139,7 +152,42 @@ impl Q8Linear {
     /// `None` for dense/other-device backends.
     pub fn packed(&self) -> Option<(&[BlockQ8_0], usize, usize)> {
         match &self.backend {
-            Q8Backend::Packed { blocks, n, k } => Some((blocks.as_slice(), *n, *k)),
+            Q8Backend::Packed { blocks, n, k, .. } => Some((blocks.as_slice(), *n, *k)),
+            Q8Backend::Dense { .. } => None,
+        }
+    }
+
+    /// Dequantize a CPU-packed q8_0 layer to row-major f32 `[n, k]`
+    /// (ggml-exact `qs * f16(d)`). Returns `None` for dense/other backends;
+    /// used by the flat decoder transformer, which needs the f32 weight
+    /// slice for the same `gemm` kernel candle uses.
+    pub fn dequant_cpu_blocks(&self) -> Option<Vec<f32>> {
+        match &self.backend {
+            Q8Backend::Packed { blocks, n, k, .. } => {
+                let kb = *k / 32;
+                let mut out = vec![0f32; *n * *k];
+                for c in 0..*n {
+                    for b in 0..kb {
+                        let p = &blocks[c * kb + b] as *const BlockQ8_0 as *const u8;
+                        let d = half::f16::from_bits(unsafe { (p as *const u16).read_unaligned() }).to_f32();
+                        let qs = unsafe { p.add(2) };
+                        for j in 0..32 {
+                            let q = unsafe { *qs.add(j) as i8 };
+                            out[c * *k + b * 32 + j] = d * q as f32;
+                        }
+                    }
+                }
+                Some(out)
+            }
+            Q8Backend::Dense { .. } => None,
+        }
+    }
+
+    /// Panel-packed weights (ggml's x86 layout) — `None` for dense
+    /// backends or off x86_64/no-AVX-VNNI.
+    pub fn panel(&self) -> Option<&super::q8panel::PanelData> {
+        match &self.backend {
+            Q8Backend::Packed { panel, .. } => panel.as_ref(),
             Q8Backend::Dense { .. } => None,
         }
     }
@@ -169,8 +217,10 @@ impl Q8Linear {
                         std::ptr::read_unaligned(chunk.as_ptr().cast::<BlockQ8_0>())
                     });
                 }
+                let kb = k / 32;
+                let panel = super::q8panel::build_panel(blocks.as_slice(), n, kb);
                 Ok(Self {
-                    backend: Q8Backend::Packed { blocks, n, k },
+                    backend: Q8Backend::Packed { blocks, n, k, panel },
                 })
             }
             _ => {
@@ -187,7 +237,7 @@ impl Q8Linear {
 impl Module for Q8Linear {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match &self.backend {
-            Q8Backend::Packed { blocks, n, k } => {
+            Q8Backend::Packed { blocks, n, k, panel } => {
                 let (m, kk) = xs.dims2()?;
                 if kk != *k {
                     candle_core::bail!("q8_0 k mismatch: {kk} vs {k}");
@@ -214,7 +264,16 @@ impl Module for Q8Linear {
                 let pool_ok = pool_on && *k % 32 == 0 && *n % 4 == 0;
                 #[cfg(not(target_arch = "x86_64"))]
                 let pool_ok = false;
-                if m == 1 && serial {
+                // ggml's x86 panel gemm — the kernel the reference engine
+                // itself uses at prefill shapes. m >= 5, CPU + AVX-VNNI.
+                static PANEL_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let panel_on = *PANEL_ON.get_or_init(|| {
+                    std::env::var("CRANE_NEUTTS_PANEL").map(|v| v != "0").unwrap_or(true)
+                });
+                let panel_ok = panel_on && panel.is_some();
+                if panel_ok {
+                    super::q8panel::forward_x(panel.as_ref().unwrap(), &x, m, &mut dst)?;
+                } else if m == 1 && serial {
                     packed_gemv_serial(blocks.as_slice(), *n, *k, &x, &mut dst);
                 } else if pool_ok {
                     super::q8pool::matmul_packed(m, *k, *n, &x, blocks.as_slice(), &mut dst);

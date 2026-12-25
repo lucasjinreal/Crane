@@ -114,7 +114,7 @@ fn init_threads(override_threads: Option<usize>) {
                 let cores = std::thread::available_parallelism()
                     .map(|c| c.get())
                     .unwrap_or(1);
-                cores.min(12).max(1)
+                cores.min(8).max(1)
             }
         },
     };

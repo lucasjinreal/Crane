@@ -129,6 +129,14 @@ pub struct Backbone {
     pub inp: Tensor, // [d, xdim]
     pub bos: Tensor, // [d]
     pub bos_host: Vec<f32>,
+    /// Flat host copies of the small per-step matrices (CPU only: populated
+    /// at load; empty on accelerators). They let the decode executor build
+    /// inputs and `zproj` readouts without Tensor allocations or candle op
+    /// dispatch, using the same `gemm` microkernel as candle (bit-identical).
+    emb_f: Vec<f32>,
+    inp_f: Vec<f32>,
+    zproj_f: Vec<f32>,
+    loop_emb_f: Vec<f32>,
     pub ln: LayerNorm,
     pub zproj: Tensor, // [z_dim, d]
     pub ev_w: Tensor,  // [NE, z_dim]
@@ -357,6 +365,21 @@ impl Backbone {
         let rope_sin_f = rope_sin.flatten_all()?.to_vec1::<f32>()?;
 
         let head = FlowHead::new(device, settings.steps, hp.head_width, &mut |n| t(n), &mut q)?;
+        let emb = t("emb.weight")?;
+        let inp = t("inp.weight")?;
+        let zproj = t("zproj.weight")?;
+        let is_cpu = matches!(device, Device::Cpu);
+        let emb_f = if is_cpu { emb.flatten_all()?.to_vec1::<f32>()? } else { Vec::new() };
+        let inp_f = if is_cpu { inp.flatten_all()?.to_vec1::<f32>()? } else { Vec::new() };
+        let zproj_f = if is_cpu { zproj.flatten_all()?.to_vec1::<f32>()? } else { Vec::new() };
+        let loop_emb_f = if is_cpu {
+            match &loop_emb {
+                Some(le) => le.flatten_all()?.to_vec1::<f32>()?,
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             hp,
@@ -364,12 +387,16 @@ impl Backbone {
             languages,
             device: device.clone(),
             frames_scale,
-            emb: t("emb.weight")?,
-            inp: t("inp.weight")?,
+            emb,
+            inp,
             bos,
             bos_host,
+            emb_f,
+            inp_f,
+            zproj_f,
+            loop_emb_f,
             ln: LayerNorm::new(t("ln.weight")?, t("ln.bias")?, 1e-5),
-            zproj: t("zproj.weight")?,
+            zproj,
             ev_w: t("ev.weight")?,
             ev_b: t("ev.bias")?,
             blocks,
@@ -425,6 +452,52 @@ impl Backbone {
         let o1 = x1.broadcast_mul(&c)?.broadcast_sub(&x2.broadcast_mul(&s)?)?;
         let o2 = x1.broadcast_mul(&s)?.broadcast_add(&x2.broadcast_mul(&c)?)?;
         Ok(Tensor::cat(&[&o1, &o2], 2)?)
+    }
+
+    /// Flat CPU replacement for [`build_input`]: fills `out` (`[n, d]`) and
+    /// `pos` (`[n]`) directly from the cached host weights. Same arithmetic
+    /// as the candle chain (`emb + inp·f16(frames) + badd`), bit-for-bit
+    /// (`inp` uses the `gemm` crate kernel candle calls).
+    pub(crate) fn build_input_flat(
+        &self,
+        n_past: usize,
+        ids: &[i32],
+        frames: &[f32],
+        out: &mut [f32],
+        pos: &mut [u32],
+    ) -> Result<()> {
+        let n = ids.len();
+        let d = self.hp.d;
+        let xdim = self.hp.xdim;
+        debug_assert_eq!(out.len(), n * d);
+        debug_assert_eq!(pos.len(), n);
+        debug_assert_eq!(frames.len(), n * xdim);
+        if self.emb_f.is_empty() {
+            bail!("build_input_flat requires CPU host weights");
+        }
+        // Round the frame inputs through f16, like the reference's append.
+        let mut fr = frames.to_vec();
+        super::exec::f16rt_rows(&mut fr);
+        let mut tmp = vec![0f32; n * d];
+        super::exec::gemm_f32_nt(&fr, n, xdim, &self.inp_f, d, &mut tmp, false);
+        for i in 0..n {
+            let id = ids[i];
+            let idx = if id >= 0 { id as usize } else { 0 };
+            let erow = &self.emb_f[idx * d..(idx + 1) * d];
+            let trow = &tmp[i * d..(i + 1) * d];
+            let orow = &mut out[i * d..(i + 1) * d];
+            if id == BOS_IN {
+                for j in 0..d {
+                    orow[j] = (erow[j] + trow[j]) + self.bos_host[j];
+                }
+            } else {
+                for j in 0..d {
+                    orow[j] = erow[j] + trow[j];
+                }
+            }
+            pos[i] = (n_past + i) as u32;
+        }
+        Ok(())
     }
 
     /// x (512-d voice frames) → model latents (xdim-d).
@@ -613,10 +686,11 @@ fn branch_attn(
     d: usize,
 ) -> Result<Tensor> {
     #[cfg(target_arch = "x86_64")]
-    // Decode segments only: at prefill-sized n, candle's tiled gemm beats
-    // the serial fused kernel (it amortizes rows × columns); the fused
-    // kernel's win is eliminating the ~64 µs/branch op-dispatch overhead.
-    if fused_attn_enabled() && matches!(device, Device::Cpu) && n <= 4 && br.raw {
+    // Use the fused kernel for prefill as well as decode: it reads the raw
+    // caches directly (no narrow/permute/contiguous/scatter Tensor chain) and
+    // is parallel over (head, query row) items. Bit-identical to the candle
+    // chain (unit-tested in `attn`), so alignment is preserved.
+    if fused_attn_enabled() && matches!(device, Device::Cpu) && br.raw {
         // Fused kernel straight onto the raw caches; `n_past = n_kv - n`
         // (build_input: n_kv = past + n).
         crate::cpu_f32_slice!(_q_g, _q_l, q_flat, q_r);
@@ -731,6 +805,57 @@ impl Branch {
 
     pub fn reset(&mut self) {
         self.n_past = 0;
+    }
+
+    /// Share the first `n` cached positions of `src` (the c-branch prompt
+    /// prefix is identical to the v-branch prompt head). Copies raw CPU
+    /// caches; Tensor caches are copied too when present so the fallback
+    /// candle attention path stays consistent.
+    pub(crate) fn share_prefix_from(&mut self, src: &Branch, n: usize) -> Result<()> {
+        if self.raw && src.raw {
+            let (heads, dh, cap) = (self.heads, self.dh, self.cap);
+            for l in 0..self.k_raw.len() {
+                for h in 0..heads {
+                    for dd in 0..dh {
+                        let s = h * dh * cap + dd * cap;
+                        self.k_raw[l][s..s + n].copy_from_slice(&src.k_raw[l][s..s + n]);
+                    }
+                    let s = h * cap * dh;
+                    self.v_raw[l][s..s + n * dh].copy_from_slice(&src.v_raw[l][s..s + n * dh]);
+                }
+            }
+        }
+        if !matches!(self.k[0].device(), Device::Cpu) || !self.raw {
+            // Non-raw devices keep only the Tensor caches; copy the same
+            // column prefix for each app.
+            for l in 0..self.k.len() {
+                let k_src = src.k[l].narrow(2, 0, n)?.contiguous()?;
+                let v_src = src.v[l].narrow(1, 0, n)?.contiguous()?;
+                // scatter_set with position indices 0..n
+                let (heads, dh) = (self.heads, self.dh);
+                let mut idxk = vec![0u32; heads * dh * n];
+                for i in 0..n {
+                    for j in 0..heads * dh {
+                        idxk[j * n + i] = i as u32;
+                    }
+                }
+                let idxk = Tensor::from_vec(idxk, (heads, dh, n), &self.k[l].device())?;
+                // source layout is [H, dh, n]; scatter expects that shape
+                self.k[l].scatter_set(&idxk, &k_src, 2)?;
+                let mut idxv = vec![0u32; heads * n * dh];
+                for h in 0..heads {
+                    for i in 0..n {
+                        for dd in 0..dh {
+                            idxv[h * n * dh + i * dh + dd] = i as u32;
+                        }
+                    }
+                }
+                let idxv = Tensor::from_vec(idxv, (heads, n, dh), &self.k[l].device())?;
+                self.v[l].scatter_set(&idxv, &v_src, 1)?;
+            }
+        }
+        self.n_past = n;
+        Ok(())
     }
 
     fn ensure(&mut self, need: usize) -> Result<()> {
@@ -855,18 +980,23 @@ pub fn decode_step_exec(
 
     c.ensure(c.n_past + m_c)?;
     v.ensure(v.n_past + m_v)?;
-    let (x_ct, pos_ct, _mask_c, n_kv_c) = build_input(bb, c, ids, frames)?;
-    let (x_vt, pos_vt, _mask_v, n_kv_v) = build_input(bb, v, ids, frames)?;
-
-    // Stack activations into the workspace (c rows first, as forward_pair's
-    // cat order) and gather the per-row positions.
-    let xc = x_ct.flatten_all()?.to_vec1::<f32>()?;
-    let xv = x_vt.flatten_all()?.to_vec1::<f32>()?;
-    ws.x[..m_c * d].copy_from_slice(&xc);
-    ws.x[m_c * d..m * d].copy_from_slice(&xv);
+    let n_kv_c = c.n_past + m_c;
+    let n_kv_v = v.n_past + m_v;
     let mut pos = vec![0u32; m];
-    pos[..m_c].copy_from_slice(&pos_ct.flatten_all()?.to_vec1::<u32>()?);
-    pos[m_c..m].copy_from_slice(&pos_vt.flatten_all()?.to_vec1::<u32>()?);
+    bb.build_input_flat(
+        c.n_past,
+        ids,
+        frames,
+        &mut ws.x[..m_c * d],
+        &mut pos[..m_c],
+    )?;
+    bb.build_input_flat(
+        v.n_past,
+        ids,
+        frames,
+        &mut ws.x[m_c * d..m * d],
+        &mut pos[m_c..m],
+    )?;
 
     // RoPE tables: flat caches built at load time (no per-step copies).
     let cos = bb.rope_cos_f.as_slice();
@@ -876,12 +1006,13 @@ pub fn decode_step_exec(
     let na = apps.len();
 
     for (l, app) in apps.iter().enumerate() {
+        let t_pre0 = std::time::Instant::now();
         let p = app.pass;
         if p >= 0 && (l == 0 || apps[l - 1].pass != p) {
             // Pass entry: remember x, add the loop embedding, remember u.
             ws.x0[..m * d].copy_from_slice(&ws.x[..m * d]);
-            if let Some(le) = &bb.loop_emb {
-                let ler = le.i(p as usize)?.flatten_all()?.to_vec1::<f32>()?;
+            if !bb.loop_emb_f.is_empty() {
+                let ler = &bb.loop_emb_f[p as usize * d..(p as usize + 1) * d];
                 for i in 0..m {
                     let row = &mut ws.x[i * d..(i + 1) * d];
                     for j in 0..d {
@@ -1003,21 +1134,23 @@ pub fn decode_step_exec(
         }
     }
 
-    // Readout: last row of each branch → ln → zproj (f32 matmul stays on
-    // candle — one small call per branch, bit-identical by construction).
+    // Readout: last row of each branch → ln → zproj (flat gemm, bit-identical
+    // to the candle matmul).
     crate::cpu_f32_slice!(_lg, _llg, _ll, bb.ln.weight());
     crate::cpu_f32_slice!(_bg, _blg, _bl, bb.ln.bias().expect("ln bias"));
     let eps = bb.ln.eps() as f32;
-    let zt = bb.zproj.t()?;
+    let z_dim = bb.zproj.dim(0)?;
     let mut lnbuf = vec![0.0f32; d];
+    let mut zc_out = vec![0.0f32; z_dim];
     exec::ln_rows(&ws.x[(m_c - 1) * d..m_c * d], &mut lnbuf, 1, d, _ll, _bl, eps);
-    let lt = Tensor::from_slice(&lnbuf, (1, d), device)?;
-    let z_c = lt.matmul(&zt)?;
+    exec::gemm_f32_nt(&lnbuf, 1, d, &bb.zproj_f, z_dim, &mut zc_out, false);
+    let z_c = Tensor::from_slice(&zc_out, (1, z_dim), device)?;
     c.n_past += m_c;
     let mut lnbuf_v = vec![0.0f32; d];
+    let mut zv_out = vec![0.0f32; z_dim];
     exec::ln_rows(&ws.x[(m - 1) * d..m * d], &mut lnbuf_v, 1, d, _ll, _bl, eps);
-    let lt_v = Tensor::from_slice(&lnbuf_v, (1, d), device)?;
-    let z_v = lt_v.matmul(&zt)?;
+    exec::gemm_f32_nt(&lnbuf_v, 1, d, &bb.zproj_f, z_dim, &mut zv_out, false);
+    let z_v = Tensor::from_slice(&zv_out, (1, z_dim), device)?;
     v.n_past += m_v;
     if *prof {
         ST_GEMV_NS.fetch_add(g_ns as u64, Relaxed);
@@ -1062,6 +1195,248 @@ fn fused_attn_exec(
         out,
     );
     Ok(())
+}
+
+/// ggml-style prefill-pair executor (CPU): the same stacked-branch schedule
+/// as [`forward_pair`] and [`decode_step_exec`], but with the same flat-f32
+/// workspace and fused kernels — no per-op candle dispatch, no per-op
+/// Tensor allocation. Attention itself stays on the candle chain (the tiled
+/// matmuls are the right shape at these sizes); the KV scatter writes the
+/// raw caches the same way `scatter_kv` does.
+///
+/// Falls back to an error if the segment exceeds `ws.max_m` (callers check
+/// this before dispatching).
+pub fn forward_pair_exec(
+    bb: &Backbone,
+    c: &mut Branch,
+    mut v: Option<&mut Branch>,
+    ids_c: &[i32],
+    frames_c: &[f32],
+    ids_v: Option<&[i32]>,
+    frames_v: Option<&[f32]>,
+    extra_c_row: Option<usize>,
+    ws: &mut super::exec::ExecWs,
+) -> Result<(Tensor, Option<Tensor>, Option<Tensor>)> {
+    use super::exec::{self, ExecWs};
+    use std::sync::atomic::Ordering::Relaxed;
+    let prof = STAGES_PROF.get_or_init(|| std::env::var_os("CRANE_NEUTTS_PROF").is_some());
+    let t_all = std::time::Instant::now();
+    let mut g_ns: u128 = 0;
+    let mut a_ns: u128 = 0;
+    let d = bb.hp.d;
+    let heads = bb.hp.heads;
+    let dh = d / heads;
+    let ffn = bb.hp.ffn;
+    let scale = 1.0f64 / (dh as f64).sqrt();
+    let m_c = ids_c.len();
+    if m_c == 0 {
+        bail!("empty segment");
+    }
+    let has_v = v.is_some() && ids_v.is_some() && frames_v.is_some();
+    let m_v = if has_v { ids_v.unwrap().len() } else { 0 };
+    let m = m_c + m_v;
+    if m > ws.max_m {
+        bail!("prefill segment exceeds workspace");
+    }
+    c.ensure(c.n_past + m_c)?;
+    let n_kv_c = c.n_past + m_c;
+    let n_kv_vv;
+    let mut pos = vec![0u32; m];
+    bb.build_input_flat(
+        c.n_past,
+        ids_c,
+        frames_c,
+        &mut ws.x[..m_c * d],
+        &mut pos[..m_c],
+    )?;
+    if has_v {
+        let vb = v.as_mut().expect("voice ids without voice branch");
+        vb.ensure(vb.n_past + m_v)?;
+        n_kv_vv = vb.n_past + m_v;
+        bb.build_input_flat(
+            vb.n_past,
+            ids_v.unwrap(),
+            frames_v.unwrap(),
+            &mut ws.x[m_c * d..m * d],
+            &mut pos[m_c..m],
+        )?;
+    } else {
+        n_kv_vv = 0;
+    }
+
+    let apps = &bb.schedule;
+    let na = apps.len();
+    let cos = bb.rope_cos_f.as_slice();
+    let sin = bb.rope_sin_f.as_slice();
+
+    for (l, app) in apps.iter().enumerate() {
+        let p = app.pass;
+        if p >= 0 && (l == 0 || apps[l - 1].pass != p) {
+            ws.x0[..m * d].copy_from_slice(&ws.x[..m * d]);
+            if !bb.loop_emb_f.is_empty() {
+                let ler = &bb.loop_emb_f[p as usize * d..(p as usize + 1) * d];
+                for i in 0..m {
+                    let row = &mut ws.x[i * d..(i + 1) * d];
+                    for j in 0..d {
+                        row[j] += ler[j];
+                    }
+                }
+            }
+            ws.u[..m * d].copy_from_slice(&ws.x[..m * d]);
+        }
+        let b = &bb.blocks[app.block];
+
+        // ln1 → flat.
+        crate::cpu_f32_slice!(_lg1, _ll1g, _ll1, b.ln1.weight());
+        crate::cpu_f32_slice!(_bg1, _bl1g, _bl1, b.ln1.bias().expect("ln1 bias"));
+        exec::ln_rows(&ws.x[..m * d], &mut ws.h[..m * d], m, d, _ll1, _bl1, b.ln1.eps() as f32);
+
+        // qkv → split.
+        let tq = std::time::Instant::now();
+        exec::q8_exec(&b.qkv, &ws.h[..m * d], m, d, &mut ws.qkv[..m * 3 * d], &mut ws.lhs)?;
+        if *prof {
+            g_ns += tq.elapsed().as_nanos();
+        }
+        for i in 0..m {
+            ws.q_all[i * d..(i + 1) * d]
+                .copy_from_slice(&ws.qkv[i * 3 * d..i * 3 * d + d]);
+            ws.k_all[i * d..(i + 1) * d]
+                .copy_from_slice(&ws.qkv[i * 3 * d + d..i * 3 * d + 2 * d]);
+            ws.v_all[i * d..(i + 1) * d]
+                .copy_from_slice(&ws.qkv[i * 3 * d + 2 * d..i * 3 * d + 3 * d]);
+        }
+
+        // RoPE + f16 round trip (flat).
+        exec::rope_rows(&ws.q_all[..m * d], &mut ws.q_r[..m * d], m, heads, dh, &pos, &cos, &sin);
+        exec::rope_rows(&ws.k_all[..m * d], &mut ws.k_r[..m * d], m, heads, dh, &pos, &cos, &sin);
+        exec::f16rt_rows(&mut ws.k_r[..m * d]);
+        exec::f16rt_rows(&mut ws.v_all[..m * d]);
+
+        // Per-branch scatter + fused attention straight onto the raw caches
+        // (no per-call Tensor construction, no candle scatter/attention chain).
+        let ta = std::time::Instant::now();
+        {
+            scatter_kv_raw(
+                c,
+                l,
+                &ws.k_r[..m_c * d],
+                &ws.v_all[..m_c * d],
+                m_c,
+                heads,
+                dh,
+            );
+            fused_attn_exec(bb, c, l, &ws.q_r, 0, m_c, n_kv_c, scale, d, &mut ws.a[..m_c * d])?;
+        }
+        if has_v {
+            let vb = v.as_mut().expect("voice ids without voice branch");
+            scatter_kv_raw(
+                vb,
+                l,
+                &ws.k_r[m_c * d..m * d],
+                &ws.v_all[m_c * d..m * d],
+                m_v,
+                heads,
+                dh,
+            );
+            fused_attn_exec(
+                bb,
+                vb,
+                l,
+                &ws.q_r,
+                m_c,
+                m_v,
+                n_kv_vv,
+                scale,
+                d,
+                &mut ws.a[m_c * d..m * d],
+            )?;
+        }
+        if *prof {
+            a_ns += ta.elapsed().as_nanos();
+        }
+
+        // o → residual.
+        let to = std::time::Instant::now();
+        exec::q8_exec(&b.o, &ws.a[..m * d], m, d, &mut ws.o[..m * d], &mut ws.lhs)?;
+        if *prof {
+            g_ns += to.elapsed().as_nanos();
+        }
+        exec::add_rows(&mut ws.x[..m * d], &ws.o[..m * d]);
+
+        // ln2 → w1 → gelu → w2 → residual (flat).
+        crate::cpu_f32_slice!(_lg2, _ll2g, _ll2, b.ln2.weight());
+        crate::cpu_f32_slice!(_bg2, _bl2g, _bl2, b.ln2.bias().expect("ln2 bias"));
+        exec::ln_rows(&ws.x[..m * d], &mut ws.h2[..m * d], m, d, _ll2, _bl2, b.ln2.eps() as f32);
+        let tw = std::time::Instant::now();
+        exec::q8_exec(&b.w1, &ws.h2[..m * d], m, d, &mut ws.w1f[..m * ffn], &mut ws.lhs)?;
+        if *prof {
+            g_ns += tw.elapsed().as_nanos();
+        }
+        exec::gelu_fast_rows(&mut ws.w1f[..m * ffn]);
+        let tw2 = std::time::Instant::now();
+        exec::q8_exec(&b.w2, &ws.w1f[..m * ffn], m, ffn, &mut ws.w2o[..m * d], &mut ws.lhs)?;
+        if *prof {
+            g_ns += tw2.elapsed().as_nanos();
+        }
+        exec::add_rows(&mut ws.x[..m * d], &ws.w2o[..m * d]);
+
+        // Pass-end gate.
+        if p >= 0 && (l + 1 == na || apps[l + 1].pass != p) {
+            let gate = bb.loop_gate[p as usize];
+            for i in 0..m * d {
+                ws.x[i] = ws.x0[i] + (ws.x[i] - ws.u[i]) * (gate as f32);
+            }
+        }
+    }
+
+    // Readout: last row of each branch → ln → zproj (candle unchanged).
+    crate::cpu_f32_slice!(_lg, _llg, _ll, bb.ln.weight());
+    crate::cpu_f32_slice!(_bg, _blg, _bl, bb.ln.bias().expect("ln bias"));
+    let eps = bb.ln.eps() as f32;
+    let z_dim = bb.zproj.dim(0)?;
+    if m_c > 0 {
+        let mut lnbuf = vec![0.0f32; d];
+        let mut zc_out = vec![0.0f32; z_dim];
+        exec::ln_rows(&ws.x[(m_c - 1) * d..m_c * d], &mut lnbuf, 1, d, _ll, _bl, eps);
+        exec::gemm_f32_nt(&lnbuf, 1, d, &bb.zproj_f, z_dim, &mut zc_out, false);
+        let z_c = Tensor::from_slice(&zc_out, (1, z_dim), &bb.device)?;
+        let z_extra = match extra_c_row {
+            Some(r) if r < m_c => {
+                let mut b = vec![0.0f32; d];
+                let mut zo = vec![0.0f32; z_dim];
+                exec::ln_rows(&ws.x[r * d..(r + 1) * d], &mut b, 1, d, _ll, _bl, eps);
+                exec::gemm_f32_nt(&b, 1, d, &bb.zproj_f, z_dim, &mut zo, false);
+                Some(Tensor::from_slice(&zo, (1, z_dim), &bb.device)?)
+            }
+            _ => None,
+        };
+        c.n_past += m_c;
+        let m_v_actual = m - m_c;
+        let z_v = match (m_v_actual, v) {
+            (0, _) | (_, None) => None,
+            (_, Some(mut vb)) => {
+                let mut lnbuf_v = vec![0.0f32; d];
+                let mut zo = vec![0.0f32; z_dim];
+                exec::ln_rows(&ws.x[(m - 1) * d..m * d], &mut lnbuf_v, 1, d, _ll, _bl, eps);
+                exec::gemm_f32_nt(&lnbuf_v, 1, d, &bb.zproj_f, z_dim, &mut zo, false);
+                let z = Tensor::from_slice(&zo, (1, z_dim), &bb.device)?;
+                vb.n_past += m_v_actual;
+                Some(z)
+            }
+        };
+        if *prof {
+            ST_GEMV_NS.fetch_add(g_ns as u64, Relaxed);
+            ST_ATTN_NS.fetch_add(a_ns as u64, Relaxed);
+            ST_OTHER_NS.fetch_add(
+                t_all.elapsed().as_nanos().saturating_sub(g_ns + a_ns) as u64,
+                Relaxed,
+            );
+            ST_CALLS.fetch_add(1, Relaxed);
+        }
+        Ok((z_c, z_v, z_extra))
+    } else {
+        bail!("empty segment");
+    }
 }
 
 pub fn forward_pair(
@@ -1312,12 +1687,14 @@ fn scatter_kv_raw(
     dh: usize,
 ) {
     let cap = br.cap;
+    let np = br.n_past;
     let kr = &mut br.k_raw[l];
-    for i in 0..n {
-        let p = br.n_past + i;
-        for h in 0..heads {
-            for dd in 0..dh {
-                kr[h * dh * cap + dd * cap + p] = kv[i * heads * dh + h * dh + dd];
+    for h in 0..heads {
+        for dd in 0..dh {
+            let dst = &mut kr[h * dh * cap + dd * cap + np..][..n];
+            let src = h * dh + dd;
+            for i in 0..n {
+                dst[i] = kv[i * heads * dh + src];
             }
         }
     }
@@ -1346,10 +1723,10 @@ fn scatter_kv(
         crate::cpu_f32_slice!(_kg, _kl, kf, k);
         crate::cpu_f32_slice!(_vg, _vl, vf, v);
         scatter_kv_raw(br, l, kf, vf, n, heads, dh);
-        if n <= 4 {
-            // Decode-sized segment: the fused attention reads the raw caches
-            // and the candle chain never sees these columns — skip the
-            // Tensor scatter_set chain entirely.
+        if fused_attn_enabled() {
+            // The fused attention reads the raw caches, so the candle chain
+            // never sees these columns — skip the Tensor scatter_set chain
+            // (and its per-call index tensors) entirely.
             return Ok(());
         }
     }
@@ -1410,6 +1787,7 @@ fn attend_one(
     let scores = (q.matmul(&k_cache)? * scale)?;
     let scores = scores.broadcast_add(mask)?;
     let pr = softmax_last(&scores)?;
+    let out = pr.matmul(&v_cache)?;
     let d = bb.hp.d;
-    Ok(pr.matmul(&v_cache)?.permute((1, 0, 2))?.contiguous()?.reshape((n, d))?)
+    Ok(out.permute((1, 0, 2))?.contiguous()?.reshape((n, d))?)
 }

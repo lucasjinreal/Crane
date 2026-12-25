@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 use candle_core::Tensor;
 
 use super::backbone::{
-    decode_step_exec, forward_pair, stages_print, stages_reset, Branch, EOS, FRAME, FRAME_IN,
+    decode_step_exec, forward_pair, forward_pair_exec, stages_print, stages_reset, Branch, EOS, FRAME, FRAME_IN,
     BOS_IN, START0, END0, DUR0, NE, F, RES,
 };
 use super::exec::ExecWs;
@@ -421,13 +421,86 @@ impl Generator {
         let mut ec: Vec<Elem> = head_c.clone();
         stream_elems(&rs, 0, nv, &mut fi_c, &rx, x_dim, bb.hp.ev0, &mut ec);
 
+        let exec_on = *EXEC_ON.get_or_init(|| {
+            std::env::var("CRANE_NEUTTS_EXEC").map(|v| v != "0").unwrap_or(true)
+        });
+        let mut ws_prefill = ExecWs::new(256, bb.hp.d, bb.hp.ffn);
         let dump_pre1 = std::env::var_os("CRANE_NEUTTS_DUMP").is_some();
         let (ids, frames) = build_seg(&ec, x_dim);
         let (vids, vframes) = build_seg(&head_v, x_dim);
         let t_prof = std::time::Instant::now();
         let t_pair = std::time::Instant::now();
-        // c- and v-branch prefill share one stacked pass over the weights.
+        // c- and v-branch prefill share one stacked pass over the weights —
+        // or, with CRANE_NEUTTS_EXEC=1 (default) + CPU, through the
+        // ggml-style workspace executor (same kernels, no per-op candle ops).
         let (z_first, z_v_first) = match v_branch.as_mut() {
+            Some(v) if exec_on && matches!(bb.device, candle_core::Device::Cpu) => {
+                // The v-branch prompt head (`head_v`) is exactly the prefix of
+                // the c-branch prefill segment (`ec`). Compute the c branch
+                // once and read `zv` from the head's last row, then copy the
+                // shared prefix K/V into the v branch — the reference engine's
+                // `share_prompt` optimization. Cuts the prefill batch from
+                // m_c+m_v to m_c and skips the whole separate v pass.
+                let share_n = vids.len();
+                let prefix_ok = share_n > 0
+                    && share_n <= ids.len()
+                    && ids[..share_n] == vids[..]
+                    && frames[..share_n * x_dim] == vframes[..share_n * x_dim];
+                if prefix_ok {
+                    match forward_pair_exec(
+                        bb,
+                        &mut c_branch,
+                        None,
+                        &ids,
+                        &frames,
+                        None,
+                        None,
+                        Some(share_n - 1),
+                        &mut ws_prefill,
+                    ) {
+                        Ok((z0, _, z_shared)) => {
+                            let zs = z_shared.expect("shared prefill readout");
+                            v.share_prefix_from(&c_branch, share_n)?;
+                            (z0, Some(zs))
+                        }
+                        Err(_) => {
+                            let (z0, z1) = forward_pair(
+                                bb,
+                                &mut c_branch,
+                                Some(v),
+                                &ids,
+                                &frames,
+                                Some(&vids),
+                                Some(&vframes),
+                            )?;
+                            (z0, z1)
+                        }
+                    }
+                } else {
+                    match forward_pair_exec(
+                        bb,
+                        &mut c_branch,
+                        Some(v),
+                        &ids,
+                        &frames,
+                        Some(&vids),
+                        Some(&vframes),
+                        None,
+                        &mut ws_prefill,
+                    ) {
+                        Ok((z0, z1, _)) => (z0, z1),
+                        Err(_) => forward_pair(
+                            bb,
+                            &mut c_branch,
+                            Some(v),
+                            &ids,
+                            &frames,
+                            Some(&vids),
+                            Some(&vframes),
+                        )?,
+                    }
+                }
+            }
             Some(v) => forward_pair(
                 bb,
                 &mut c_branch,
@@ -563,7 +636,7 @@ impl Generator {
                 e.map(|v| v as i32).unwrap_or(-1)
             );
             eprint!("DUMP text ids:");
-            for &id in pr.text.iter().take(40) {
+            for &id in pr.text.iter().take(200) {
                 eprint!(" {id}");
             }
             eprintln!();
@@ -585,9 +658,6 @@ impl Generator {
             stages_reset();
         }
         let prefill_ms = t_prof.elapsed().as_secs_f64() * 1e3;
-        let exec_on = *EXEC_ON.get_or_init(|| {
-            std::env::var("CRANE_NEUTTS_EXEC").map(|v| v != "0").unwrap_or(true)
-        });
         let mut ws = ExecWs::new(2, bb.hp.d, bb.hp.ffn);
         let mut step_ms = 0f64;
         let mut flow_ms = 0f64;

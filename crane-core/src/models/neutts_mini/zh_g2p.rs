@@ -760,8 +760,8 @@ mod tests {
         // Full sentences through the whole zh frontend (preprocess + g2p),
         // compared against the reference engine's output.
         let g = |t: &str| super::super::frontend::normalize(t, "zh", &dir).unwrap();
-        assert_eq!(g("今天天气"), "jin1 tian1 tian1 qi4");
-        assert_eq!(g("天气很好"), "tian1 qi4 hen3 hao3");
+        assert_eq!(g("今天天气"), "jin1 tian1 tian1 qi4.");
+        assert_eq!(g("天气很好"), "tian1 qi4 hen3 hao3.");
         assert_eq!(
             g("今天天气很好，我们去公园散步吧。明年我会来中国。"),
             "jin1 tian1 tian1 qi4 hen3 hao3, wo3 men qu4 gong1 yuan2 san4 bu4 ba. ming2 nian2 wo3 hui4 lai2 zhong1 guo2."

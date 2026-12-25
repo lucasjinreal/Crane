@@ -75,6 +75,7 @@ pub mod q8;
 mod q8avx;
 #[cfg(target_arch = "x86_64")]
 pub mod q8pool;
+pub mod q8panel;
 #[cfg(target_arch = "x86_64")]
 pub mod attn;
 pub mod pool;
@@ -331,8 +332,15 @@ impl NeuTtsMini {
         to: usize,
     ) -> Result<Vec<f32>> {
         let xdim = self.backbone.hp.xdim;
+        let prof = std::env::var_os("CRANE_NEUTTS_PROF").is_some();
+        let t = Instant::now();
         let y = self.backbone.output_y(&frames[from * xdim..to * xdim], to - from)?;
+        let t2 = t.elapsed().as_secs_f64() * 1e3;
         let inp = self.decoder.latent_in(&y, to - from)?;
+        let t3 = t.elapsed().as_secs_f64() * 1e3;
+        if prof {
+            eprintln!("neutts_mini decoder: output_y {t2:.1} ms, latent_in {:.1} ms (n={})", t3 - t2, to - from);
+        }
         self.decoder.decode_frames(st, &inp, to - from)
     }
 }

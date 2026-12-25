@@ -282,6 +282,16 @@ impl Spm {
         String::from_utf8(out).expect("normalized text is valid UTF-8")
     }
 
+    /// Debug accessor: piece bytes.
+    #[doc(hidden)]
+    pub fn piece_bytes(&self, id: usize) -> Vec<u8> { self.pieces[id].clone() }
+    /// Debug accessor: piece score.
+    #[doc(hidden)]
+    pub fn score_of(&self, id: usize) -> f32 { self.scores[id] }
+    /// Debug accessor: piece type.
+    #[doc(hidden)]
+    pub fn type_of(&self, id: usize) -> i32 { self.types[id] }
+
     /// Encode one string into piece ids (with `1 + id` applied by callers, as
     /// in the reference).
     pub fn encode(&self, text: &str) -> Vec<i32> {

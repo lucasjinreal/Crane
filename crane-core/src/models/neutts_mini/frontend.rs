@@ -50,11 +50,73 @@ pub fn normalize(text: &str, language: &str, model_dir: &Path) -> Result<String>
     match iso.as_str() {
         "zh" => {
             let pre = zh_preprocess(text);
-            zh_g2p::g2p(&pre, model_dir)
+            Ok(sentence_final(&zh_g2p::g2p(&pre, model_dir)?))
         }
         "ja" => Ok(ja_units_v1(text)),
-        _ => Ok(quote_map(text)),
+        _ => Ok(sentence_final(&quote_map(text))),
     }
+}
+
+/// `Normaliser::ApplySentenceFinal`: strip a trailing pause run, append the
+/// sentence-final character when the text doesn't end with one, collapse
+/// redundant punctuation-before-terminal, and collapse double-space.
+fn sentence_final(text: &str) -> String {
+    let mut out = text.to_string();
+    // trailing pause: strip [\s,،:;\-]+ at the end
+    while let Some(last) = out.chars().last() {
+        if last.is_whitespace() || matches!(last, ',' | '،' | ':' | ';' | '-') {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let last = out.chars().last().unwrap();
+    let terminal = matches!(
+        last,
+        '.' | '!' | '?' | '。' | '！' | '？' | '۔' | '؟' | '।' | '…'
+    );
+    if !terminal {
+        out.push('.');
+    }
+    // redundant punctuation before terminal: collapse "[\s,،:;\-]+([.!?。！？۔؟।…])"
+    let chars: Vec<char> = out.chars().collect();
+    let mut cleaned = String::with_capacity(out.len());
+    let mut i = 0;
+    let mut punct_run: Vec<char> = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        let is_pause = c.is_whitespace() || matches!(c, ',' | '،' | ':' | ';' | '-');
+        let is_term = matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '۔' | '؟' | '।' | '…');
+        if is_pause {
+            punct_run.push(c);
+        } else if is_term && !punct_run.is_empty() {
+            punct_run.clear();
+            cleaned.push(c);
+        } else {
+            cleaned.extend(punct_run.drain(..));
+            cleaned.push(c);
+        }
+        i += 1;
+    }
+    cleaned.extend(punct_run.drain(..));
+    // multi-space collapse
+    let mut collapsed = String::with_capacity(cleaned.len());
+    let mut prev_space = false;
+    for c in cleaned.chars() {
+        if c == ' ' || c == '\t' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        collapsed.push(c);
+    }
+    collapsed
 }
 
 /// The punctuation/symbol part of the reference `ChineseNormaliser::operator()`

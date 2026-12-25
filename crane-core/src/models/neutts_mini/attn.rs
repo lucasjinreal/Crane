@@ -251,6 +251,50 @@ pub fn fused_attn(
     scale: f32,
     out: &mut [f32],
 ) {
+    // Two paths:
+    //  - serial (n >= 4): keep the tiny-loop cost, no dispatch.
+    //  - parallel: decode (n = 1) — the 8 head-items are independent and
+    //    exp-bound, so one parallel dispatch per call halves the per-step
+    //    attn time. Dispatch cost is measured ~3-8 µs; net win for n = 1.
+    static PAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let par_default = h * n >= 8;
+    if par_default && *PAR.get_or_init(|| {
+        std::env::var("CRANE_NEUTTS_ATTN_SERIAL").map(|v| v != "1").unwrap_or(true)
+    }) {
+        // Per-item scratch is required — the item loop is parallel now.
+        struct Job<'a> {
+            q: &'a [f32], q_off: usize, n: usize, k: &'a [f32], v: &'a [f32],
+            h: usize, dh: usize, cap: usize, n_kv: usize, n_past: usize,
+            scale: f32, out: *mut f32,
+        }
+        unsafe impl Sync for Job<'_> {}
+        impl Job<'_> {
+            fn run(&self, item: usize) {
+                let i = item / self.h;
+                let hh = item % self.h;
+                // Full out slice: attn_item computes the global offset from
+                // (i, hh) — a per-item sub-slice would index out of bounds.
+                // SAFETY: the dispatcher owns the full buffer; writes are
+                // disjoint per (i, hh).
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(self.out, self.n * self.h * self.dh)
+                };
+                thread_local! { static SC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+                SC.with(|sc| {
+                    let mut scratch = sc.borrow_mut();
+                    if scratch.len() < self.n_kv { scratch.resize(self.n_kv, 0.0); }
+                    attn_item(self.q, self.q_off, i, hh, self.k, self.v, self.h, self.dh, self.cap, self.n_kv, self.n_past, self.scale, &mut scratch, out);
+                });
+            }
+        }
+        let job = Job { q, q_off, n, k, v, h, dh, cap, n_kv, n_past, scale, out: out.as_mut_ptr() };
+        super::pool::execute_chunked(h * n, |lo, hi| {
+            for item in lo..hi {
+                job.run(item);
+            }
+        });
+        return;
+    }
     SCRATCH.with(|sc| {
         let mut scratch = sc.borrow_mut();
         if scratch.len() < n_kv {

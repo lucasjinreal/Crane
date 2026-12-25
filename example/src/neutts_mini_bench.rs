@@ -32,6 +32,83 @@ fn main() -> Result<()> {
     }
     println!("matmul [1,512]x[512,1536] x100: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
 
+    // 0c. panel vs k_quants at decode/prefill shapes
+    {
+        use crane_core::models::neutts_mini::q8panel;
+        use crane_core::candle_core::quantized::k_quants::BlockQ8_0;
+        use crane_core::candle_core::quantized::k_quants::GgmlType;
+        fn mk_blocks(n: usize, k: usize, seed: u64) -> Vec<BlockQ8_0> {
+            let kb = k / 32;
+            let mut out = Vec::with_capacity(n * kb);
+            let mut s = seed;
+            for r in 0..n {
+                let row: Vec<f32> = (0..k).map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 33) as f32 / 2147483648.0) * 2.0 - 1.0
+                }).collect();
+                // ggml-exact quantize (same scheme as production)
+                for b in 0..kb {
+                    let slice = &row[b * 32..(b + 1) * 32];
+                    let mut amax = 0f32;
+                    for &v in slice { amax = amax.max(v.abs()); }
+                    let d = amax / 127.0f32;
+                    let id = if d != 0f32 { 1.0f32 / d } else { 0.0f32 };
+                    let d16 = crane_core::models::neutts_mini::q8panel::f16_from_f32(d);
+                    let mut blk = [0u8; 34];
+                    blk[0..2].copy_from_slice(&d16.to_bits().to_le_bytes());
+                    for j in 0..32 { blk[2 + j] = f32::round(slice[j] * id) as i8 as u8; }
+                    out.push(unsafe { std::ptr::read_unaligned(blk.as_ptr().cast::<BlockQ8_0>()) });
+                }
+            }
+            out
+        }
+        let mut rng = 7u64;
+        for &(m, n, k) in &[
+            (1usize, 1536usize, 512usize),
+            (2, 1536, 512),
+            (43, 1536, 512),
+            (1, 512, 2048),
+            (43, 512, 2048),
+            (126, 1536, 512),
+            (126, 512, 512),
+            (126, 2048, 512),
+            (126, 512, 2048),
+        ] {
+            let kb = k / 32;
+            let w = mk_blocks(n, k, 42);
+            let panel = q8panel::build_panel(&w, n, kb);
+            let x: Vec<f32> = (0..m * k)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((rng >> 33) as f32 / 2147483648.0) * 4.0 - 2.0
+                })
+                .collect();
+            let mut out_kq = vec![0f32; m * n];
+            let mut out_panel = vec![0f32; m * n];
+            crane_core::candle_core::quantized::k_quants::matmul((m, k, n), &x, &w, &mut out_kq).unwrap();
+            if let Some(pd) = &panel {
+                q8panel::forward_x(pd, &x, m, &mut out_panel).unwrap();
+            }
+            let mut best_kq = f64::MAX;
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                crane_core::candle_core::quantized::k_quants::matmul((m, k, n), &x, &w, &mut out_kq).unwrap();
+                best_kq = best_kq.min(t.elapsed().as_secs_f64());
+            }
+            let mut best_panel = f64::MAX;
+            if let Some(pd) = &panel {
+                for _ in 0..7 {
+                    let t = std::time::Instant::now();
+                    q8panel::forward_x(pd, &x, m, &mut out_panel).unwrap();
+                    best_panel = best_panel.min(t.elapsed().as_secs_f64());
+                }
+            }
+            let diff = out_kq.iter().zip(out_panel.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            println!("panel[{m},{k}]x[{k},{n}]: k_quants {:.1} us | panel {:.1} us | diff {:.2e}",
+                     best_kq * 1e6, best_panel * 1e6, diff);
+        }
+    }
+
     // 0b. raw k_quants q8_0 gemv/gemm: isolates candle's kernel + pool dispatch
     // from the Q8Linear wrappers, at decode (m=1,2) and prefill (m~107) shapes.
     {
@@ -117,6 +194,38 @@ fn main() -> Result<()> {
             let qp = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             assert_eq!(a, b, "q8pool vs k_quants mismatch");
             println!("gemv [{m},{k}]x[{k},{n}]: k_quants {kq:.1} us | q8pool {qp:.1} us");
+        }
+    }
+
+    // 0d. fused_attn kernel on realistic decode shapes (n=1, n_kv=150/250).
+    {
+        let dev = Device::Cpu;
+        for &(n_kv, iters) in &[(150usize, 400usize), (250, 400), (150usize, 400usize)] {
+            let h = 8usize;
+            let dh = 64usize;
+            let cap = 512usize;
+            let mut seed = 55u64;
+            let n = 1usize;
+            let mut q_vec = vec![0.0f32; h * dh];
+            for i in 0..h * dh { q_vec[i] = rnd2(&mut seed); }
+            let mut k_vec = vec![0.0f32; h * dh * cap];
+            let mut v_vec = vec![0.0f32; h * cap * dh];
+            for i in 0..k_vec.len() { k_vec[i] = rnd2(&mut seed); }
+            for i in 0..v_vec.len() { v_vec[i] = rnd2(&mut seed); }
+            let mut out = vec![0.0f32; h * dh];
+            // warmup
+            crane_core::models::neutts_mini::attn::fused_attn(
+                &q_vec, 0, n, &k_vec, &v_vec, h, dh, cap, n_kv, n_kv - 1, 0.125, &mut out,
+            );
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                crane_core::models::neutts_mini::attn::fused_attn(
+                    &q_vec, 0, n, &k_vec, &v_vec, h, dh, cap, n_kv, n_kv - 1, 0.125, &mut out,
+                );
+                std::hint::black_box(&out);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            println!("fused_attn decode n=1 n_kv={n_kv}: {us:.1} us/call");
         }
     }
 

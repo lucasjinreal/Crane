@@ -25,6 +25,25 @@
 use candle_core::Result;
 use half::f16;
 
+/// Run `f(lo, hi)` over disjoint row chunks on candle's persistent barrier
+/// pool. Callers only pass element-wise or row-independent work so the
+/// per-element arithmetic order (and hence bit-identity) is unchanged.
+#[inline]
+fn par_rows(n: usize, min_per_unit: usize, f: impl Fn(usize, usize) + Sync) {
+    if n < 16 {
+        f(0, n);
+        return;
+    }
+    let units = n.div_ceil(min_per_unit.max(1));
+    super::pool::execute_chunked(units, |ulo, uhi| {
+        for u in ulo..uhi {
+            let lo = u * min_per_unit;
+            let hi = (lo + min_per_unit).min(n);
+            f(lo, hi);
+        }
+    });
+}
+
 /// LayerNorm over `n` rows of width `d`, replicating candle-nn's fused CPU
 /// `layer_norm` kernel bit-for-bit. `x`/`out`: `[n, d]`; `alpha`/`beta`: `[d]`.
 pub fn ln_rows(
@@ -38,9 +57,7 @@ pub fn ln_rows(
 ) {
     debug_assert_eq!(x.len(), n * d);
     debug_assert_eq!(out.len(), n * d);
-    for r in 0..n {
-        let xs = &x[r * d..(r + 1) * d];
-        let os = &mut out[r * d..(r + 1) * d];
+    let row = |r: usize, xs: &[f32], os: &mut [f32]| {
         // Verbatim candle-nn `ops::layer_norm::inner` (f32 path): sequential
         // one-pass sums, E[x²]−mean², sqrt-then-recip, mul-then-add output.
         let mut sum = 0f32;
@@ -54,6 +71,30 @@ pub fn ln_rows(
         let inv_std = (var + eps).sqrt().recip();
         for i in 0..d {
             os[i] = (xs[i] - mean) * inv_std * alpha[i] + beta[i];
+        }
+        let _ = r;
+    };
+    if n >= 16 {
+        let out_addr = out.as_mut_ptr() as usize;
+        let x_addr = x.as_ptr() as usize;
+        par_rows(n, 4, move |lo, hi| {
+            for r in lo..hi {
+                unsafe {
+                    let xs = std::slice::from_raw_parts(
+                        (x_addr as *const f32).add(r * d),
+                        d,
+                    );
+                    let os = std::slice::from_raw_parts_mut(
+                        (out_addr as *mut f32).add(r * d),
+                        d,
+                    );
+                    row(r, xs, os);
+                }
+            }
+        });
+    } else {
+        for r in 0..n {
+            row(r, &x[r * d..(r + 1) * d], &mut out[r * d..(r + 1) * d]);
         }
     }
 }
@@ -74,19 +115,47 @@ pub fn rope_rows(
     let half = dh / 2;
     debug_assert_eq!(x.len(), n * h * dh);
     debug_assert_eq!(out.len(), n * h * dh);
-    for i in 0..n {
-        let p = pos[i] as usize;
-        let c = &cos[p * half..(p + 1) * half];
-        let s = &sin[p * half..(p + 1) * half];
-        for hh in 0..h {
-            let base = (i * h + hh) * dh;
-            for d in 0..half {
-                let x1 = x[base + d];
-                let x2 = x[base + half + d];
-                out[base + d] = x1 * c[d] - x2 * s[d];
-                out[base + half + d] = x1 * s[d] + x2 * c[d];
+    let mut run = |lo: usize, hi: usize| {
+        for i in lo..hi {
+            let p = pos[i] as usize;
+            let c = &cos[p * half..(p + 1) * half];
+            let s = &sin[p * half..(p + 1) * half];
+            for hh in 0..h {
+                let base = (i * h + hh) * dh;
+                for d in 0..half {
+                    let x1 = x[base + d];
+                    let x2 = x[base + half + d];
+                    out[base + d] = x1 * c[d] - x2 * s[d];
+                    out[base + half + d] = x1 * s[d] + x2 * c[d];
+                }
             }
         }
+    };
+    if n >= 16 {
+        let out_addr = out.as_mut_ptr() as usize;
+        let x_addr = x.as_ptr() as usize;
+        par_rows(n, 4, move |lo, hi| {
+            for i in lo..hi {
+                let p = pos[i] as usize;
+                let c = &cos[p * half..(p + 1) * half];
+                let s = &sin[p * half..(p + 1) * half];
+                for hh in 0..h {
+                    let base = (i * h + hh) * dh;
+                    unsafe {
+                        let xp = (x_addr as *const f32).add(base);
+                        let op = (out_addr as *mut f32).add(base);
+                        for d in 0..half {
+                            let x1 = *xp.add(d);
+                            let x2 = *xp.add(half + d);
+                            *op.add(d) = x1 * c[d] - x2 * s[d];
+                            *op.add(half + d) = x1 * s[d] + x2 * c[d];
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        run(0, n);
     }
 }
 
@@ -98,26 +167,180 @@ pub fn gelu_fast_rows(x: &mut [f32]) {
     const BETA: f32 =
         (1.41421356237309504880f64 * 1.12837916709551257390f64 * 0.5) as f32;
     const KAPPA: f32 = 0.044715f64 as f32;
-    for v in x.iter_mut() {
-        let xv = *v;
+    #[inline(always)]
+    fn one(xv: f32) -> f32 {
         let cube = xv * xv * xv;
         let inner = (xv + cube * KAPPA) * BETA;
         let e = (inner * -2.0).exp();
-        *v = xv / (e + 1.0);
+        xv / (e + 1.0)
+    }
+    let n = x.len();
+    if n >= 16384 {
+        let addr = x.as_mut_ptr() as usize;
+        let unit = 4096usize;
+        let units = n.div_ceil(unit);
+        super::pool::execute_chunked(units, move |ulo, uhi| {
+            for u in ulo..uhi {
+                let lo = u * unit;
+                let hi = (lo + unit).min(n);
+                unsafe {
+                    let s = std::slice::from_raw_parts_mut((addr as *mut f32).add(lo), hi - lo);
+                    for v in s.iter_mut() {
+                        *v = one(*v);
+                    }
+                }
+            }
+        });
+    } else {
+        for v in x.iter_mut() {
+            *v = one(*v);
+        }
     }
 }
 
 /// The f16 round trip (`to_dtype(F16)?.to_dtype(F32)?`) over a flat slice.
 pub fn f16rt_rows(x: &mut [f32]) {
-    for v in x.iter_mut() {
-        *v = f16::from_f32(*v).to_f32();
+    let n = x.len();
+    if n >= 32768 {
+        let addr = x.as_mut_ptr() as usize;
+        let unit = 8192usize;
+        let units = n.div_ceil(unit);
+        super::pool::execute_chunked(units, move |ulo, uhi| {
+            for u in ulo..uhi {
+                let lo = u * unit;
+                let hi = (lo + unit).min(n);
+                unsafe {
+                    let s = std::slice::from_raw_parts_mut((addr as *mut f32).add(lo), hi - lo);
+                    for v in s.iter_mut() {
+                        *v = f16::from_f32(*v).to_f32();
+                    }
+                }
+            }
+        });
+    } else {
+        for v in x.iter_mut() {
+            *v = f16::from_f32(*v).to_f32();
+        }
     }
 }
 
 /// Elementwise `a += b` over equal-length slices (residual adds).
 pub fn add_rows(a: &mut [f32], b: &[f32]) {
-    for (ai, &bi) in a.iter_mut().zip(b) {
-        *ai += bi;
+    let n = a.len();
+    if n >= 32768 {
+        let addr = a.as_mut_ptr() as usize;
+        let b_addr = b.as_ptr() as usize;
+        let unit = 8192usize;
+        let units = n.div_ceil(unit);
+        super::pool::execute_chunked(units, move |ulo, uhi| {
+            for u in ulo..uhi {
+                let lo = u * unit;
+                let hi = (lo + unit).min(n);
+                unsafe {
+                    let ap = (addr as *mut f32).add(lo);
+                    let bp = (b_addr as *const f32).add(lo);
+                    for i in 0..hi - lo {
+                        *ap.add(i) += *bp.add(i);
+                    }
+                }
+            }
+        });
+    } else {
+        for (ai, &bi) in a.iter_mut().zip(b) {
+            *ai += bi;
+        }
+    }
+}
+
+/// Collective row-major f32 GEMM: `out[m, n] = a[m, k] * b[k, n]`, using
+/// the same `gemm` crate candle's CPU `matmul` calls (so per-element
+/// arithmetic is bit-identical to the candle chain), but with sequential
+/// execution for the small decode-step matvecs where rayon dispatch costs
+/// more than the math.
+pub fn gemm_f32_nn(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    n: usize,
+    out: &mut [f32],
+    parallel: bool,
+) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(b.len(), k * n);
+    debug_assert_eq!(out.len(), m * n);
+    let par = if parallel {
+        gemm::Parallelism::Rayon(candle_core::utils::get_num_threads())
+    } else {
+        gemm::Parallelism::None
+    };
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            out.as_mut_ptr(),
+            1,
+            n as isize,
+            false,
+            a.as_ptr(),
+            1,
+            k as isize,
+            b.as_ptr(),
+            1,
+            n as isize,
+            0.0f32,
+            1.0f32,
+            false,
+            false,
+            false,
+            par,
+        );
+    }
+}
+
+/// `out[m, n] = a[m, k] * w^T`, where `w` is stored row-major `[n, k]`
+/// (the layout candle's linear layers hold). Same gemm kernel as
+/// [`gemm_f32_nn`], with the B operand's strides transposed.
+pub fn gemm_f32_nt(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    w: &[f32],
+    n: usize,
+    out: &mut [f32],
+    parallel: bool,
+) {
+    debug_assert_eq!(a.len(), m * k);
+    debug_assert_eq!(w.len(), n * k);
+    debug_assert_eq!(out.len(), m * n);
+    let par = if parallel {
+        gemm::Parallelism::Rayon(candle_core::utils::get_num_threads())
+    } else {
+        gemm::Parallelism::None
+    };
+    unsafe {
+        gemm::gemm(
+            m,
+            n,
+            k,
+            out.as_mut_ptr(),
+            1,
+            n as isize,
+            false,
+            a.as_ptr(),
+            1,
+            k as isize,
+            w.as_ptr(),
+            k as isize,
+            1,
+            0.0f32,
+            1.0f32,
+            false,
+            false,
+            false,
+            par,
+        );
     }
 }
 
@@ -191,6 +414,14 @@ pub fn q8_exec(
     // it reuses a thread-local lhs scratch (no per-call allocation), and it
     // is the bit-identical reference for engine alignment. The executor's win
     // is the surrounding elementwise ops + workspace buffers, not the gemv.
+    // ggml's x86 panel gemm (same dispatch as Q8Linear::forward): pre-loaded
+    // panel data + the direct forward_x path — the fastest measured.
+    if let Some(pd) = l.panel() {
+        if pd.blocks * 32 == k && out.len() == m * pd.rows {
+            super::q8panel::forward_x(pd, x, m, out)?;
+            return Ok(());
+        }
+    }
     if let Some((blocks, n, kk)) = l.packed() {
         if kk == k && out.len() == m * n {
             candle_core::quantized::k_quants::matmul((m, k, n), x, blocks, out)?;
@@ -372,6 +603,75 @@ mod tests {
         // Not a panic on mismatch: the executor may need f64 math instead.
         println!("gate f32-cast mismatches: {bad}/{n}");
         assert!(bad == 0 || bad <= n / 4, "gate semantics wildly different");
+    }
+
+    #[test]
+    fn row_matmul_simple_vs_candle() {
+        let dev = Device::Cpu;
+        let mut seed = 555u64;
+        for &(m, k, n) in &[(1usize, 96usize, 512usize), (1, 512, 128), (2, 512, 1536), (3, 512, 512)] {
+            let x = rnd(m * k, &mut seed);
+            let wt = rnd(n * k, &mut seed);
+            let w = Tensor::from_slice(&wt, (n, k), &dev).unwrap();
+            let xt = Tensor::from_slice(&x, (m, k), &dev).unwrap();
+            let expect = xt
+                .matmul(&w.t().unwrap())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let mut got = vec![0f32; m * n];
+            gemm_f32_nt(&x, m, k, &wt, n, &mut got, false);
+            let bad = expect
+                .iter()
+                .zip(got.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(bad, 0, "gemm_f32_nt mismatch m={m} k={k} n={n}");
+            // NN against a transposed materialized weight
+            let wt2: Vec<f32> = {
+                let mut v = vec![0f32; k * n];
+                for j in 0..n {
+                    for i in 0..k {
+                        v[i * n + j] = wt[j * k + i];
+                    }
+                }
+                v
+            };
+            let expect2 = xt
+                .matmul(&Tensor::from_slice(&wt2, (k, n), &dev).unwrap())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let mut got2 = vec![0f32; m * n];
+            gemm_f32_nn(&x, m, k, &wt2, n, &mut got2, false);
+            let bad2 = expect2
+                .iter()
+                .zip(got2.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(bad2, 0, "gemm_f32_nn mismatch m={m} k={k} n={n}");
+            let iters = 1000;
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                gemm_f32_nt(&x, m, k, &wt, n, &mut got, false);
+                std::hint::black_box(&got);
+            }
+            let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = blackbox_matmul(&xt, &w);
+                std::hint::black_box(1);
+            }
+            let us2 = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("shape m={m} k={k} n={n}: gemm_nt {us:.1} us | candle {us2:.1} us");
+        }
+    }
+    fn blackbox_matmul(x: &Tensor, w: &Tensor) -> Tensor {
+        x.matmul(&w.t().unwrap()).unwrap()
     }
 
     #[test]
